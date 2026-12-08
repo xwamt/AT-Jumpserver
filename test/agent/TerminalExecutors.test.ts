@@ -445,6 +445,61 @@ describe('TerminalExecutors', () => {
     expect(wrapped).toContain(`eval '${normalized.replaceAll("'", "'\\''")}'`);
   });
 
+  it('preserves here-doc bodies and comment-looking script lines', () => {
+    const command = [
+      '# run the setup script',
+      'cat <<EOF',
+      '# this hash belongs to the script body',
+      'echo setup',
+      'EOF'
+    ].join('\n');
+
+    const normalized = normalizeShellCommand(command);
+
+    expect(normalized).toBe('cat <<EOF\n# this hash belongs to the script body\necho setup\nEOF');
+  });
+
+  it('preserves legal multi-line quoted scripts', () => {
+    const command = "python3 -c '\nprint(1)\n'";
+    expect(normalizeShellCommand(command)).toBe(command);
+  });
+
+  it('preserves backslash continuations instead of joining them with semicolons', () => {
+    const command = 'printf "%s\\n" \\\n  hello \\\n  world';
+    expect(normalizeShellCommand(command)).toBe(command);
+  });
+
+  it('does not append a semicolon after the mysql \\G terminator', () => {
+    expect(ensureSemicolon('SELECT * FROM users\\G')).toBe('SELECT * FROM users\\G');
+    expect(ensureSemicolon('SELECT * FROM users\\g')).toBe('SELECT * FROM users\\g');
+    expect(ensureSemicolon('SELECT 1')).toBe('SELECT 1;');
+  });
+
+  it('strips the mysql table border that immediately follows the start marker', async () => {
+    const output = new TerminalOutputBuffer();
+    const write = vi.fn((_input: string) => {
+      output.append('__JMS_SQL_START_abc__   |\n');
+      output.append('+----+\n');
+      output.append('| 1  |\n');
+      output.append('+----+\n');
+      output.append('__JMS_SQL_END_abc__\n');
+    });
+    const executor = new MysqlCliExecutor({ idFactory: () => 'abc' });
+
+    const result = await executor.execute({
+      terminalId: 'terminal-1',
+      assetId: 'mysql-1',
+      assetName: 'mysql-1',
+      sql: 'SELECT 1\\G',
+      write,
+      output,
+      timeoutMs: 1000,
+      maxOutputBytes: 1024
+    });
+
+    expect(result.output).toBe('| 1  |\n+----+\n');
+  });
+
   it('mysql executor sends exactly ensureSemicolon(sql) between the markers', async () => {
     const sql = '  SELECT 1 ';
     expect(ensureSemicolon(sql)).toBe('SELECT 1;');
@@ -481,6 +536,31 @@ describe('TerminalExecutors', () => {
       output.append('PONG\r');
       output.append('127.0.0.1:44563> ECHO __JMS_REDIS_END_abc__\r');
       output.append('__JMS_REDIS_END_abc__\r');
+    });
+    const executor = new RedisCliExecutor({ idFactory: () => 'abc' });
+
+    await expect(executor.execute({
+      terminalId: 'terminal-1',
+      assetId: 'redis-1',
+      assetName: 'redis-1',
+      command: 'PING',
+      write,
+      output,
+      timeoutMs: 1000,
+      maxOutputBytes: 8192
+    })).resolves.toMatchObject({
+      output: 'PONG',
+      timedOut: false,
+      truncated: false
+    });
+  });
+
+  it('accepts the quoted ECHO reply redis-cli prints by default', async () => {
+    const output = new TerminalOutputBuffer();
+    const write = vi.fn(() => {
+      output.append('"__JMS_REDIS_START_abc__"\r');
+      output.append('PONG\r');
+      output.append('"__JMS_REDIS_END_abc__"\r');
     });
     const executor = new RedisCliExecutor({ idFactory: () => 'abc' });
 

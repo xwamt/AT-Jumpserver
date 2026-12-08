@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { webSessionStoreKey } from '../jumpserver/webSessionStore';
 import {
   assetTrustKey,
   bastionDisplayName,
@@ -25,6 +28,7 @@ const ASSET_TRUST_KEY = 'jumpserverManager.assetTrust';
 const PREFERRED_ACCOUNTS_KEY = 'jumpserverManager.preferredAccounts';
 const PASSWORD_KEY = 'jumpserverManager.password';
 const passwordKey = (id: string) => `jumpserverManager.password.${id}`;
+const accessKeySecretKey = (id: string) => `jumpserverManager.accessKeySecret.${id}`;
 
 export interface ExtensionMemento {
   get<T>(key: string, defaultValue: T): T;
@@ -35,6 +39,11 @@ export interface SecretStore {
   get(key: string): Thenable<string | undefined>;
   store(key: string, value: string): Thenable<void>;
   delete(key: string): Thenable<void>;
+}
+
+/** Structural subset of `vscode.Uri`; keeps this module free of the vscode import. */
+export interface CacheStorageUri {
+  readonly fsPath: string;
 }
 
 function stampBastionId(rows: unknown, bastionId: string): unknown[] {
@@ -81,19 +90,25 @@ function dropRaw<T extends { raw: Record<string, unknown> }>(row: T): T {
 
 export class JumpServerConfigManager {
   private readonly idFactory: () => string;
+  private readonly storageUri: CacheStorageUri | undefined;
   private migrated?: Promise<void>;
+  private legacyCacheMigration?: Promise<void>;
   private bastionsCache?: JumpServerBastion[];
   private assetsCache?: CachedJumpServerAsset[];
   private nodesCache?: CachedJumpServerNode[];
+  /** Per-bastion parse cache for storageUri mode, invalidated on write/delete. */
+  private readonly cachedAssetFiles = new Map<string, CachedJumpServerAsset[]>();
+  private readonly cachedNodeFiles = new Map<string, CachedJumpServerNode[]>();
   private assetTrustCache?: Record<string, 'policy' | 'full'>;
   private preferredAccountsCache?: Record<string, string>;
 
   constructor(
     private readonly globalState: ExtensionMemento,
     private readonly secrets: SecretStore,
-    options?: { idFactory?: () => string }
+    options?: { idFactory?: () => string; storageUri?: CacheStorageUri }
   ) {
     this.idFactory = options?.idFactory ?? randomUUID;
+    this.storageUri = options?.storageUri;
   }
 
   async listBastions(): Promise<JumpServerBastion[]> {
@@ -114,7 +129,7 @@ export class JumpServerConfigManager {
     return bastion;
   }
 
-  async saveBastion(bastion: JumpServerBastion, password?: string): Promise<void> {
+  async saveBastion(bastion: JumpServerBastion, password?: string, accessKeySecret?: string): Promise<void> {
     await this.migrateIfNeeded();
     const parsed = parseJumpServerBastion(bastion);
     const bastions = await this.listBastions();
@@ -127,13 +142,14 @@ export class JumpServerConfigManager {
     if (password !== undefined) {
       await this.secrets.store(passwordKey(parsed.id), password);
     }
+    if (accessKeySecret !== undefined) {
+      await this.secrets.store(accessKeySecretKey(parsed.id), accessKeySecret);
+    }
   }
 
   async deleteBastion(id: string): Promise<void> {
     await this.migrateIfNeeded();
     const bastions = (await this.listBastions()).filter((item) => item.id !== id);
-    const assets = (await this.listCachedAssets()).filter((asset) => asset.bastionId !== id);
-    const nodes = (await this.listCachedAssetNodes()).filter((node) => node.bastionId !== id);
     const trustPrefix = `${id}/`;
     const trust = Object.fromEntries(
       Object.entries(this.readAssetTrustOverlay()).filter(([key]) => !key.startsWith(trustPrefix))
@@ -142,8 +158,18 @@ export class JumpServerConfigManager {
       Object.entries(this.readPreferredAccounts()).filter(([key]) => !key.startsWith(trustPrefix))
     );
     await this.globalState.update(BASTIONS_KEY, bastions);
-    await this.globalState.update(ASSETS_KEY, assets);
-    await this.globalState.update(NODES_KEY, nodes);
+    if (this.storageUri) {
+      await this.ensureLegacyCacheMigration();
+      await rm(this.assetsFilePath(id), { force: true });
+      await rm(this.nodesFilePath(id), { force: true });
+      this.cachedAssetFiles.delete(id);
+      this.cachedNodeFiles.delete(id);
+    } else {
+      const assets = (await this.listCachedAssets()).filter((asset) => asset.bastionId !== id);
+      const nodes = (await this.listCachedAssetNodes()).filter((node) => node.bastionId !== id);
+      await this.globalState.update(ASSETS_KEY, assets);
+      await this.globalState.update(NODES_KEY, nodes);
+    }
     await this.globalState.update(ASSET_TRUST_KEY, trust);
     await this.globalState.update(PREFERRED_ACCOUNTS_KEY, preferredAccounts);
     this.bastionsCache = undefined;
@@ -152,6 +178,10 @@ export class JumpServerConfigManager {
     this.assetTrustCache = undefined;
     this.preferredAccountsCache = undefined;
     await this.secrets.delete(passwordKey(id));
+    await this.secrets.delete(accessKeySecretKey(id));
+    // The cached web-session cookie pair is a live credential; deleting the
+    // bastion must not leave it behind in SecretStorage as an orphan.
+    await this.secrets.delete(webSessionStoreKey(id));
   }
 
   async getSettings(): Promise<JumpServerSettings | undefined> {
@@ -188,6 +218,8 @@ export class JumpServerConfigManager {
         orgId: parsed.orgId,
         username: parsed.username,
         verifyTls: parsed.verifyTls,
+        authMode: 'password',
+        accessKeyId: '',
         updatedAt: parsed.updatedAt
       }, password);
       return;
@@ -205,6 +237,8 @@ export class JumpServerConfigManager {
     await this.migrateIfNeeded();
     for (const bastion of await this.listBastions()) {
       await this.secrets.delete(passwordKey(bastion.id));
+      await this.secrets.delete(accessKeySecretKey(bastion.id));
+      await this.secrets.delete(webSessionStoreKey(bastion.id));
     }
     await this.secrets.delete(PASSWORD_KEY);
     await this.globalState.update(BASTIONS_KEY, []);
@@ -213,6 +247,11 @@ export class JumpServerConfigManager {
     await this.globalState.update(SETTINGS_KEY, undefined);
     await this.globalState.update(ASSET_TRUST_KEY, undefined);
     await this.globalState.update(PREFERRED_ACCOUNTS_KEY, undefined);
+    if (this.storageUri) {
+      await rm(this.cacheDirectory(), { recursive: true, force: true });
+    }
+    this.cachedAssetFiles.clear();
+    this.cachedNodeFiles.clear();
     this.bastionsCache = undefined;
     this.assetsCache = undefined;
     this.nodesCache = undefined;
@@ -229,6 +268,15 @@ export class JumpServerConfigManager {
     return this.secrets.get(passwordKey(bastionId));
   }
 
+  async getAccessKeySecret(id?: string): Promise<string | undefined> {
+    await this.migrateIfNeeded();
+    const bastionId = id ?? (await this.listBastions())[0]?.id;
+    if (!bastionId) {
+      return undefined;
+    }
+    return this.secrets.get(accessKeySecretKey(bastionId));
+  }
+
   async requirePassword(id?: string): Promise<string> {
     const password = await this.getPassword(id);
     if (!password) {
@@ -239,20 +287,33 @@ export class JumpServerConfigManager {
 
   async saveCachedAssets(bastionId: string, assets: CachedJumpServerAsset[]): Promise<void> {
     await this.migrateIfNeeded();
-    const others = (await this.listCachedAssets()).filter((asset) => asset.bastionId !== bastionId);
     // Persist raw as {} (schema defaults it): nothing reads it back, and the
-    // original API blobs would bloat globalState and the next parse.
+    // original API blobs would bloat the cache and the next parse.
     const stamped = assets.map((asset) => ({
       ...asset,
       bastionId,
       raw: {}
     }));
+    if (this.storageUri) {
+      // Migrate before writing: otherwise a later migration could resurrect
+      // the legacy snapshot on top of the data this refresh just wrote.
+      await this.ensureLegacyCacheMigration();
+      const parsed = parseCachedJumpServerAssets(stamped);
+      await this.writeCacheFile(this.assetsFilePath(bastionId), parsed);
+      this.cachedAssetFiles.set(bastionId, parsed);
+      this.assetsCache = undefined;
+      return;
+    }
+    const others = (await this.listCachedAssets()).filter((asset) => asset.bastionId !== bastionId);
     await this.globalState.update(ASSETS_KEY, parseCachedJumpServerAssets([...others, ...stamped]));
     this.assetsCache = undefined;
   }
 
   async listCachedAssets(bastionId?: string): Promise<CachedJumpServerAsset[]> {
     await this.migrateIfNeeded();
+    if (this.storageUri) {
+      return this.listCachedAssetsFromFiles(bastionId);
+    }
     this.assetsCache ??= parseCachedRows(this.globalState.get<unknown[]>(ASSETS_KEY, []), parseCachedJumpServerAsset);
     const assets = this.assetsCache;
     return bastionId ? assets.filter((asset) => asset.bastionId === bastionId) : assets;
@@ -260,21 +321,156 @@ export class JumpServerConfigManager {
 
   async saveCachedAssetNodes(bastionId: string, nodes: CachedJumpServerNode[]): Promise<void> {
     await this.migrateIfNeeded();
-    const others = (await this.listCachedAssetNodes()).filter((node) => node.bastionId !== bastionId);
     const stamped = nodes.map((node) => ({
       ...node,
       bastionId,
       raw: {}
     }));
+    if (this.storageUri) {
+      await this.ensureLegacyCacheMigration();
+      const parsed = parseCachedJumpServerNodes(stamped);
+      await this.writeCacheFile(this.nodesFilePath(bastionId), parsed);
+      this.cachedNodeFiles.set(bastionId, parsed);
+      this.nodesCache = undefined;
+      return;
+    }
+    const others = (await this.listCachedAssetNodes()).filter((node) => node.bastionId !== bastionId);
     await this.globalState.update(NODES_KEY, parseCachedJumpServerNodes([...others, ...stamped]));
     this.nodesCache = undefined;
   }
 
   async listCachedAssetNodes(bastionId?: string): Promise<CachedJumpServerNode[]> {
     await this.migrateIfNeeded();
+    if (this.storageUri) {
+      return this.listCachedNodesFromFiles(bastionId);
+    }
     this.nodesCache ??= parseCachedRows(this.globalState.get<unknown[]>(NODES_KEY, []), parseCachedJumpServerNode);
     const nodes = this.nodesCache;
     return bastionId ? nodes.filter((node) => node.bastionId === bastionId) : nodes;
+  }
+
+  private async listCachedAssetsFromFiles(bastionId?: string): Promise<CachedJumpServerAsset[]> {
+    await this.ensureLegacyCacheMigration();
+    if (bastionId) {
+      const cached = this.cachedAssetFiles.get(bastionId);
+      if (cached) {
+        return cached;
+      }
+      const loaded = await this.readCacheFile(this.assetsFilePath(bastionId), parseCachedJumpServerAsset);
+      this.cachedAssetFiles.set(bastionId, loaded);
+      return loaded;
+    }
+    const bastions = await this.listBastions();
+    const assets: CachedJumpServerAsset[] = [];
+    for (const bastion of bastions) {
+      assets.push(...await this.listCachedAssetsFromFiles(bastion.id));
+    }
+    return assets;
+  }
+
+  private async listCachedNodesFromFiles(bastionId?: string): Promise<CachedJumpServerNode[]> {
+    await this.ensureLegacyCacheMigration();
+    if (bastionId) {
+      const cached = this.cachedNodeFiles.get(bastionId);
+      if (cached) {
+        return cached;
+      }
+      const loaded = await this.readCacheFile(this.nodesFilePath(bastionId), parseCachedJumpServerNode);
+      this.cachedNodeFiles.set(bastionId, loaded);
+      return loaded;
+    }
+    const bastions = await this.listBastions();
+    const nodes: CachedJumpServerNode[] = [];
+    for (const bastion of bastions) {
+      nodes.push(...await this.listCachedNodesFromFiles(bastion.id));
+    }
+    return nodes;
+  }
+
+  private cacheDirectory(): string {
+    return join(this.storageUri!.fsPath, 'cache');
+  }
+
+  private assetsFilePath(bastionId: string): string {
+    return join(this.cacheDirectory(), `assets-${bastionId}.json`);
+  }
+
+  private nodesFilePath(bastionId: string): string {
+    return join(this.cacheDirectory(), `nodes-${bastionId}.json`);
+  }
+
+  private async readCacheFile<T extends { raw: Record<string, unknown> }>(
+    path: string,
+    parseRow: (value: unknown) => T
+  ): Promise<T[]> {
+    try {
+      const raw = JSON.parse(await readFile(path, 'utf8')) as unknown;
+      return parseCachedRows(raw, parseRow);
+    } catch {
+      // A missing or corrupt per-bastion cache only costs one refresh; it must
+      // never take down the whole tree.
+      return [];
+    }
+  }
+
+  private async writeCacheFile(path: string, rows: unknown[]): Promise<void> {
+    await mkdir(dirname(path), { recursive: true });
+    // Per-write temporary names: two refreshes of the same bastion must not
+    // delete or rename each other's half-written file.
+    const tempPath = `${path}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tempPath, JSON.stringify(rows), 'utf8');
+      // Rename is atomic on the destination filesystem: a crash mid-write must
+      // not leave a truncated cache file the next launch cannot parse.
+      await rename(tempPath, path);
+    } finally {
+      await rm(tempPath, { force: true });
+    }
+  }
+
+  /**
+   * The v0.2.2 cache lived under two globalState keys covering every bastion.
+   * On first access with a storage directory, split it into per-bastion files
+   * and clear the monolithic keys so later refreshes stop rewriting all rows.
+   */
+  private async ensureLegacyCacheMigration(): Promise<void> {
+    if (!this.storageUri) {
+      return;
+    }
+    this.legacyCacheMigration ??= this.migrateLegacyCaches();
+    return this.legacyCacheMigration;
+  }
+
+  private async migrateLegacyCaches(): Promise<void> {
+    const legacyAssets = parseCachedRows(
+      this.globalState.get<unknown[]>(ASSETS_KEY, []),
+      parseCachedJumpServerAsset
+    );
+    const legacyNodes = parseCachedRows(
+      this.globalState.get<unknown[]>(NODES_KEY, []),
+      parseCachedJumpServerNode
+    );
+    if (legacyAssets.length === 0 && legacyNodes.length === 0) {
+      return;
+    }
+    const bastionIds = new Set<string>([
+      ...legacyAssets.map((asset) => asset.bastionId),
+      ...legacyNodes.map((node) => node.bastionId)
+    ]);
+    for (const bastionId of bastionIds) {
+      await this.writeCacheFile(
+        this.assetsFilePath(bastionId),
+        parseCachedJumpServerAssets(legacyAssets.filter((asset) => asset.bastionId === bastionId))
+      );
+      await this.writeCacheFile(
+        this.nodesFilePath(bastionId),
+        parseCachedJumpServerNodes(legacyNodes.filter((node) => node.bastionId === bastionId))
+      );
+    }
+    await this.globalState.update(ASSETS_KEY, undefined);
+    await this.globalState.update(NODES_KEY, undefined);
+    this.cachedAssetFiles.clear();
+    this.cachedNodeFiles.clear();
   }
 
   /**

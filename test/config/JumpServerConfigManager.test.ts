@@ -1,6 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
 import { JumpServerConfigManager, type ExtensionMemento, type SecretStore } from '../../src/config/JumpServerConfigManager';
 import type { CachedJumpServerAsset, CachedJumpServerNode, JumpServerBastion, JumpServerSettings } from '../../src/config/schema';
+
+const tempCacheDirs: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(tempCacheDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function tempCacheDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'jms-cache-test-'));
+  tempCacheDirs.push(dir);
+  return dir;
+}
 
 class MemoryMemento implements ExtensionMemento {
   data = new Map<string, unknown>();
@@ -53,8 +68,10 @@ function bastion(overrides: Partial<JumpServerBastion> = {}): JumpServerBastion 
     orgId: '',
     username: 'alan',
     verifyTls: true,
-    updatedAt: 1,
-    ...overrides
+    ...overrides,
+    authMode: overrides.authMode ?? 'password',
+    accessKeyId: overrides.accessKeyId ?? '',
+    updatedAt: overrides.updatedAt ?? 1
   };
 }
 
@@ -125,6 +142,49 @@ describe('JumpServerConfigManager', () => {
 
     expect(await manager.listBastions()).toEqual([]);
     await expect(manager.requirePassword(saved.id)).rejects.toThrow('JumpServer password is not configured.');
+  });
+
+  it('deletes the cached web session secret with the bastion', async () => {
+    const secrets = new MemorySecretStore();
+    const manager = new JumpServerConfigManager(new MemoryMemento(), secrets);
+    const saved = bastion();
+
+    await manager.saveBastion(saved, 'super-secret');
+    secrets.data.set(`jumpserver.webSession.${saved.id}`, '{"cookies":[{"name":"sessionid","value":"live"}]}');
+
+    await manager.deleteBastion(saved.id);
+
+    expect(secrets.data.has(`jumpserver.webSession.${saved.id}`)).toBe(false);
+  });
+
+  it('stores Access Key credentials in SecretStorage and deletes them with the bastion', async () => {
+    const secrets = new MemorySecretStore();
+    const manager = new JumpServerConfigManager(new MemoryMemento(), secrets);
+    const saved = bastion({ authMode: 'accessKey', accessKeyId: 'ak-123' });
+
+    await manager.saveBastion(saved, undefined, 'access-secret-value');
+
+    expect(await manager.getAccessKeySecret(saved.id)).toBe('access-secret-value');
+    expect(JSON.stringify([...secrets.data.values()])).toContain('access-secret-value');
+
+    await manager.deleteBastion(saved.id);
+
+    expect(secrets.data.has(`jumpserverManager.accessKeySecret.${saved.id}`)).toBe(false);
+  });
+
+  it('deleteSettings clears every bastion web session secret', async () => {
+    const secrets = new MemorySecretStore();
+    const manager = new JumpServerConfigManager(new MemoryMemento(), secrets);
+    const firstId = '11111111-1111-1111-1111-111111111111';
+    const secondId = '22222222-2222-2222-2222-222222222222';
+    await manager.saveBastion(bastion({ id: firstId }), 'pw-1');
+    await manager.saveBastion(bastion({ id: secondId }), 'pw-2');
+    secrets.data.set(`jumpserver.webSession.${firstId}`, '{}');
+    secrets.data.set(`jumpserver.webSession.${secondId}`, '{}');
+
+    await manager.deleteSettings();
+
+    expect(secrets.data.size).toBe(0);
   });
 
   it('drops raw asset payloads instead of persisting or caching them', async () => {
@@ -239,6 +299,8 @@ describe('JumpServerConfigManager', () => {
       orgId: '',
       username: 'alan',
       verifyTls: true,
+      authMode: 'password',
+      accessKeyId: '',
       updatedAt: 1
     }, 'prod-secret');
     await manager.saveBastion({
@@ -248,6 +310,8 @@ describe('JumpServerConfigManager', () => {
       orgId: '',
       username: 'bob',
       verifyTls: true,
+      authMode: 'password',
+      accessKeyId: '',
       updatedAt: 1
     }, 'test-secret');
     await manager.saveCachedAssets('11111111-1111-1111-1111-111111111111', [
@@ -538,6 +602,111 @@ describe('JumpServerConfigManager', () => {
     await manager.deleteSettings();
 
     expect(globalState.data.get('jumpserverManager.assetTrust')).toBeUndefined();
+  });
+
+  it('writes each bastion cache to its own file and leaves sibling files untouched', async () => {
+    const dir = await tempCacheDir();
+    const firstId = '11111111-1111-1111-1111-111111111111';
+    const secondId = '22222222-2222-2222-2222-222222222222';
+    const manager = new JumpServerConfigManager(new MemoryMemento(), new MemorySecretStore(), {
+      storageUri: { fsPath: dir }
+    });
+    await manager.saveBastion(bastion({ id: firstId }));
+    await manager.saveBastion(bastion({ id: secondId }));
+
+    await manager.saveCachedAssets(firstId, [asset({ id: 'asset-a', bastionId: firstId })]);
+    await manager.saveCachedAssets(secondId, [asset({ id: 'asset-b', bastionId: secondId })]);
+    const secondFile = join(dir, 'cache', `assets-${secondId}.json`);
+    const secondBefore = await readFile(secondFile, 'utf8');
+
+    await manager.saveCachedAssets(firstId, [asset({ id: 'asset-a2', bastionId: firstId })]);
+
+    expect(await readFile(secondFile, 'utf8')).toBe(secondBefore);
+    expect(JSON.parse(await readFile(join(dir, 'cache', `assets-${firstId}.json`), 'utf8'))).toEqual([
+      expect.objectContaining({ id: 'asset-a2', bastionId: firstId })
+    ]);
+    await expect(manager.listCachedAssets()).resolves.toHaveLength(2);
+    await expect(manager.listCachedAssets(secondId)).resolves.toEqual([
+      expect.objectContaining({ id: 'asset-b', bastionId: secondId })
+    ]);
+  });
+
+  it('migrates legacy cache before a refresh so old data cannot overwrite the new snapshot', async () => {
+    const dir = await tempCacheDir();
+    const bastionId = '11111111-1111-1111-1111-111111111111';
+    const globalState = new MemoryMemento();
+    globalState.data.set('jumpserverManager.cachedAssets', [
+      asset({ id: 'legacy-asset', bastionId })
+    ]);
+    const manager = new JumpServerConfigManager(globalState, new MemorySecretStore(), {
+      storageUri: { fsPath: dir }
+    });
+    await manager.saveBastion(bastion({ id: bastionId }));
+    // A refresh of this bastion writes the fresh snapshot first; a later
+    // lazy migration must not resurrect the legacy row on top of it.
+    await manager.saveCachedAssets(bastionId, [asset({ id: 'fresh-asset', bastionId })]);
+
+    await expect(manager.listCachedAssets(bastionId)).resolves.toEqual([
+      expect.objectContaining({ id: 'fresh-asset' })
+    ]);
+    expect(globalState.data.has('jumpserverManager.cachedAssets')).toBe(false);
+  });
+
+  it('uses a unique temporary file so concurrent cache writes cannot corrupt each other', async () => {
+    const dir = await tempCacheDir();
+    const bastionId = '11111111-1111-1111-1111-111111111111';
+    const manager = new JumpServerConfigManager(new MemoryMemento(), new MemorySecretStore(), {
+      storageUri: { fsPath: dir }
+    });
+    await manager.saveBastion(bastion({ id: bastionId }));
+
+    await Promise.all([
+      manager.saveCachedAssets(bastionId, [asset({ id: 'batch-a', bastionId })]),
+      manager.saveCachedAssets(bastionId, [asset({ id: 'batch-b', bastionId })])
+    ]);
+
+    const rows = JSON.parse(await readFile(join(dir, 'cache', `assets-${bastionId}.json`), 'utf8')) as Array<{ id: string }>;
+    expect(['batch-a', 'batch-b']).toContain(rows[0].id);
+    const leftovers = (await import('node:fs/promises')).readdir(join(dir, 'cache'));
+    expect((await leftovers).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('migrates the legacy globalState cache into per-bastion files and clears the old keys', async () => {
+    const dir = await tempCacheDir();
+    const bastionId = '11111111-1111-1111-1111-111111111111';
+    const globalState = new MemoryMemento();
+    globalState.data.set('jumpserverManager.cachedAssets', [asset({ id: 'legacy-asset', bastionId })]);
+    globalState.data.set('jumpserverManager.cachedAssetNodes', [node({ id: 'legacy-node', bastionId })]);
+    const manager = new JumpServerConfigManager(globalState, new MemorySecretStore(), {
+      storageUri: { fsPath: dir }
+    });
+    await manager.saveBastion(bastion({ id: bastionId }));
+
+    await expect(manager.listCachedAssets()).resolves.toEqual([
+      expect.objectContaining({ id: 'legacy-asset', bastionId })
+    ]);
+    expect(globalState.data.has('jumpserverManager.cachedAssets')).toBe(false);
+    expect(globalState.data.has('jumpserverManager.cachedAssetNodes')).toBe(false);
+    expect(JSON.parse(await readFile(join(dir, 'cache', `assets-${bastionId}.json`), 'utf8'))).toEqual([
+      expect.objectContaining({ id: 'legacy-asset' })
+    ]);
+    expect(JSON.parse(await readFile(join(dir, 'cache', `nodes-${bastionId}.json`), 'utf8'))).toEqual([
+      expect.objectContaining({ id: 'legacy-node' })
+    ]);
+  });
+
+  it('deletes a bastion cache file with the bastion', async () => {
+    const dir = await tempCacheDir();
+    const bastionId = '11111111-1111-1111-1111-111111111111';
+    const manager = new JumpServerConfigManager(new MemoryMemento(), new MemorySecretStore(), {
+      storageUri: { fsPath: dir }
+    });
+    await manager.saveBastion(bastion({ id: bastionId }));
+    await manager.saveCachedAssets(bastionId, [asset({ id: 'asset-a', bastionId })]);
+
+    await manager.deleteBastion(bastionId);
+
+    await expect(readFile(join(dir, 'cache', `assets-${bastionId}.json`), 'utf8')).rejects.toThrow();
   });
 
   it('lists overrides optionally filtered by bastion', async () => {

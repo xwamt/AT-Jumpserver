@@ -111,6 +111,7 @@ export function registerSftpCommands(deps: SftpCommandsDeps): vscode.Disposable[
         await openRemotePreviewFile({
           storageUri: context.globalStorageUri ?? context.extensionUri,
           remotePath: item.entry.path,
+          connectionKey: sftpManager.getActiveConnectionKey(),
           previewStore: sftpPreviewStore,
           initialContent: allowed.sample,
           downloadFile: (remotePath, localPath) => sftpManager.downloadFile(remotePath, localPath, false),

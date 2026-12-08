@@ -12,6 +12,8 @@
 const PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*/g;
 /** A bearer token contains no whitespace, so stopping there keeps the rest of a log line intact. */
 const BEARER_PATTERN = /Authorization:\s*Bearer\s+[^;\s]+/gi;
+const SIGNATURE_AUTH_PATTERN = /Authorization:\s*Signature\s+[^\r\n]+/gi;
+const SIGNATURE_HEADER_PATTERN = /Signature:\s*keyId=[^\r\n]+/gi;
 const COOKIE_HEADER_PATTERN = /Cookie:\s*[^;\r\n]+/gi;
 /**
  * Value terminators are `;`, `&` and whitespace, which covers the three shapes
@@ -22,12 +24,14 @@ const COOKIE_HEADER_PATTERN = /Cookie:\s*[^;\r\n]+/gi;
  */
 const CREDENTIAL_PAIR_PATTERN = /\b(csrftoken|sessionid|token|password|secret|cookie)\s*=\s*([^;\s&]+)/gi;
 
-const SENSITIVE_KEY = /password|secret|token|cookie|authorization|private/i;
+const SENSITIVE_KEY = /password|secret|token|cookie|authorization|private|signature/i;
 
 export function redactSensitiveText(value: string): string {
   return value
     .replace(PRIVATE_KEY_PATTERN, '[REDACTED_PRIVATE_KEY]')
     .replace(BEARER_PATTERN, 'Authorization: Bearer [REDACTED]')
+    .replace(SIGNATURE_AUTH_PATTERN, 'Authorization: Signature [REDACTED]')
+    .replace(SIGNATURE_HEADER_PATTERN, 'Signature: [REDACTED]')
     .replace(COOKIE_HEADER_PATTERN, 'Cookie: [REDACTED]')
     .replace(CREDENTIAL_PAIR_PATTERN, '$1=[REDACTED]');
 }

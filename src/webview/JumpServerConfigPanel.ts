@@ -11,8 +11,9 @@ import { t } from '../i18n/t';
 
 export interface JumpServerConfigPanelStore {
   getBastion(id: string): Promise<JumpServerBastion | undefined>;
-  saveBastion(bastion: JumpServerBastion, password?: string): Promise<void>;
+  saveBastion(bastion: JumpServerBastion, password?: string, accessKeySecret?: string): Promise<void>;
   getPassword?(id: string): Promise<string | undefined>;
+  getAccessKeySecret?(id: string): Promise<string | undefined>;
 }
 
 export interface ConfigTestClient {
@@ -33,6 +34,9 @@ type ConfigFormPayload = {
   username: string;
   password: string;
   verifyTls: boolean;
+  authMode?: 'password' | 'accessKey';
+  accessKeyId?: string;
+  accessKeySecret?: string;
 };
 
 type ConfigMessage = {
@@ -93,18 +97,34 @@ export class JumpServerConfigPanel {
       }
       const savedId = payload.bastionId || idFactory();
       try {
-        await store.saveBastion(
-          {
-            id: savedId,
-            name: bastionDisplayName(payload.displayName, payload.baseUrl),
-            baseUrl: payload.baseUrl,
-            orgId: payload.orgId,
-            username: payload.username,
-            verifyTls: payload.verifyTls,
-            updatedAt: Date.now()
-          },
-          payload.password || undefined
-        );
+        if (payload.authMode === 'accessKey') {
+          if (!payload.accessKeyId?.trim()) {
+            throw new Error(t('Access Key ID is required.'));
+          }
+          const existingSecret = payload.bastionId
+            ? await store.getAccessKeySecret?.(payload.bastionId)
+            : undefined;
+          if (!payload.accessKeySecret && !existingSecret) {
+            throw new Error(t('Access Key Secret is required.'));
+          }
+        }
+        const savedBastion = {
+          id: savedId,
+          name: bastionDisplayName(payload.displayName, payload.baseUrl),
+          baseUrl: payload.baseUrl,
+          orgId: payload.orgId,
+          username: payload.username,
+          verifyTls: payload.verifyTls,
+          authMode: payload.authMode === 'accessKey' ? 'accessKey' as const : 'password' as const,
+          accessKeyId: payload.accessKeyId?.trim() ?? '',
+          updatedAt: Date.now()
+        };
+        const accessKeySecret = payload.authMode === 'accessKey' ? (payload.accessKeySecret || undefined) : undefined;
+        if (accessKeySecret) {
+          await store.saveBastion(savedBastion, payload.password || undefined, accessKeySecret);
+        } else {
+          await store.saveBastion(savedBastion, payload.password || undefined);
+        }
         clearKokoCapabilityCache(savedId);
       } catch (error) {
         const errorText = t('JumpServer configuration was not saved. {message}', {
@@ -153,6 +173,8 @@ async function handleTestConnection(
       orgId: payload.orgId,
       username: payload.username,
       verifyTls: payload.verifyTls,
+      authMode: payload.authMode === 'accessKey' ? 'accessKey' : 'password',
+      accessKeyId: payload.accessKeyId?.trim() ?? '',
       updatedAt: Date.now()
     });
   } catch (error) {
@@ -164,14 +186,30 @@ async function handleTestConnection(
     return;
   }
 
-  const password = payload.password || (payload.bastionId ? await store.getPassword?.(payload.bastionId) : undefined);
-  if (!password) {
-    postToWebview({
-      type: 'testResult',
-      ok: false,
-      message: t('Password is required to test the connection.')
-    });
-    return;
+  const authMode = bastion.authMode === 'accessKey' ? 'accessKey' : 'password';
+  const accessKeySecret = authMode === 'accessKey'
+    ? (payload.accessKeySecret || (payload.bastionId ? await store.getAccessKeySecret?.(payload.bastionId) : undefined))
+    : undefined;
+  let password = '';
+  if (authMode === 'accessKey') {
+    if (!bastion.accessKeyId || !accessKeySecret) {
+      postToWebview({
+        type: 'testResult',
+        ok: false,
+        message: t('Access Key ID and Secret are required to test the connection.')
+      });
+      return;
+    }
+  } else {
+    password = payload.password || (payload.bastionId ? await store.getPassword?.(payload.bastionId) : undefined) || '';
+    if (!password) {
+      postToWebview({
+        type: 'testResult',
+        ok: false,
+        message: t('Password is required to test the connection.')
+      });
+      return;
+    }
   }
 
   const client = clientFactory({
@@ -179,7 +217,10 @@ async function handleTestConnection(
     orgId: bastion.orgId,
     username: bastion.username,
     password,
-    verifyTls: bastion.verifyTls
+    verifyTls: bastion.verifyTls,
+    ...(authMode === 'accessKey'
+      ? { authMode: 'accessKey' as const, accessKeyId: bastion.accessKeyId || undefined, accessKeySecret }
+      : {})
   });
   try {
     await client.healthCheck();
@@ -228,20 +269,30 @@ export function createConfigAssets(extensionUri: vscode.Uri): WebviewAsset {
 
 export function renderJumpServerConfigBody(bastion?: Partial<JumpServerBastion>): string {
   const isEdit = Boolean(bastion?.id);
+  const authMode = bastion?.authMode === 'accessKey' ? 'accessKey' : 'password';
   const hiddenBastionId = bastion?.id
     ? `<input type="hidden" name="bastionId" value="${escapeAttr(bastion.id)}" />`
     : '';
   const passwordAttrs = isEdit
     ? `placeholder="${escapeAttr(t('Leave blank to keep current password'))}"`
     : 'required';
+  const accessKeySecretAttrs = isEdit
+    ? `placeholder="${escapeAttr(t('Leave blank to keep current secret'))}"`
+    : '';
   return `<main class="config-shell">
   <form id="configForm" class="config-form">
     ${hiddenBastionId}
     <label>${escapeAttr(t('Display name'))}<input name="displayName" value="${escapeAttr(bastion?.name ?? '')}" /></label>
     <label>${escapeAttr(t('Base URL'))}<input name="baseUrl" required placeholder="https://jumpserver.example.com" value="${escapeAttr(bastion?.baseUrl ?? '')}" /><span class="field-hint">${escapeAttr(t('Example: https://jumpserver.example.com'))}</span></label>
     <label>${escapeAttr(t('Org ID'))}<input name="orgId" placeholder="${escapeAttr(t('Optional — leave blank to detect automatically'))}" value="${escapeAttr(bastion?.orgId ?? '')}" /><span class="field-hint">${escapeAttr(t('Leave blank to auto-detect or select an organization on refresh.'))}</span></label>
+    <label>${escapeAttr(t('Authentication method'))}<select name="authMode" id="authMode">
+      <option value="password"${authMode === 'password' ? ' selected' : ''}>${escapeAttr(t('Password'))}</option>
+      <option value="accessKey"${authMode === 'accessKey' ? ' selected' : ''}>${escapeAttr(t('Access Key (HTTP Signature)'))}</option>
+    </select><span class="field-hint">${escapeAttr(t('Access Key mode requires JumpServer 5.0+; older versions still need a password for the Django web session.'))}</span></label>
     <label>${escapeAttr(t('Username'))}<input name="username" required value="${escapeAttr(bastion?.username ?? '')}" /></label>
-    <label>${escapeAttr(t('Password'))}<input name="password" type="password" autocomplete="current-password" ${passwordAttrs} /></label>
+    <label data-auth-field="password">${escapeAttr(t('Password'))}<input name="password" type="password" autocomplete="current-password" ${passwordAttrs} /></label>
+    <label data-auth-field="accessKey">${escapeAttr(t('Access Key ID'))}<input name="accessKeyId" value="${escapeAttr(bastion?.accessKeyId ?? '')}" /></label>
+    <label data-auth-field="accessKey">${escapeAttr(t('Access Key Secret'))}<input name="accessKeySecret" type="password" autocomplete="off" ${accessKeySecretAttrs} /></label>
     <label class="config-row"><input name="verifyTls" type="checkbox" ${bastion?.verifyTls === false ? '' : 'checked'} /> ${escapeAttr(t('Verify TLS'))}</label>
     <div class="config-actions">
       <button type="submit" id="saveBtn">${escapeAttr(t('Save'))}</button>

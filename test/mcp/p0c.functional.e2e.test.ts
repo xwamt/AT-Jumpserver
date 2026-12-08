@@ -197,6 +197,7 @@ describe('P0c functional e2e smoke', () => {
     const auto = after.mcpServers['AT Series'].autoApprove ?? [];
     expect(auto).toEqual([
       'at_list_providers',
+      'at_list_targets',
       'at_search_tools',
       'at_get_tool',
       'at_select_tools',

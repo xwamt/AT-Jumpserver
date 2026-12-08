@@ -133,6 +133,39 @@ describe('B1 & B2: KoKo 5.0 connect-ticket & WS Bearer handshake', () => {
     expect(client.lastKokoWarmupMs()).toBe(0);
   });
 
+  it('refuses Access Key sessions on pre-5.0 bastions without attempting an empty-password form login', async () => {
+    let loginCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/api/v1/settings/client/versions/')) {
+        return new Response(JSON.stringify(['4.1.0']), { status: 200 });
+      }
+      if (url.includes('/core/auth/login') || url.includes('/koko/connect/')) {
+        loginCalls++;
+        return new Response('<html>login</html>', { status: 200 });
+      }
+      if (url.includes('/api/v1/authentication/auth/')) {
+        return new Response(JSON.stringify({ token: 'unexpected' }), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+    const client = new JumpServerClient({
+      ...settings,
+      password: '',
+      authMode: 'accessKey',
+      accessKeyId: 'ak-123',
+      accessKeySecret: 'test-secret'
+    }, fetchMock as any);
+
+    await expect(client.openKokoWebSocket({
+      endpoint,
+      tokenId: 'token-1',
+      cols: 80,
+      rows: 24,
+      webSocketFactory: vi.fn()
+    })).rejects.toThrow(/requires JumpServer 5\.0/);
+    expect(loginCalls).toBe(0);
+  });
+
   it('Step 2: on 5.0, if ticket endpoint fails (e.g. 404), falls back gracefully to cookie authentication', async () => {
     let loginPostCalled = false;
     let upgradedUrl = '';
@@ -416,5 +449,95 @@ describe('B1 & B2: KoKo 5.0 connect-ticket & WS Bearer handshake', () => {
 
     expect(wsHeaders.Authorization).toBeUndefined();
     expect(wsHeaders.Cookie).toContain('sessionid=cookie-sess-4x');
+  });
+
+  it('refreshes the REST Bearer and retries createKokoConnectTicket once after a 401', async () => {
+    let authCalls = 0;
+    const ticketAuthorizations: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/api/v1/authentication/auth/')) {
+        authCalls++;
+        return new Response(JSON.stringify({ token: `bearer-${authCalls}` }), { status: 200 });
+      }
+      if (url.includes('/koko/api/connect-ticket/')) {
+        ticketAuthorizations.push(String((init?.headers as Record<string, string>)?.Authorization));
+        if (ticketAuthorizations.length === 1) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        return new Response(JSON.stringify({ ticket: 'ticket-retry', token_id: 'token-1' }), { status: 201 });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const client = new JumpServerClient(settings, fetchMock as any);
+    const result = await client.createKokoConnectTicket({ endpoint, tokenId: 'token-1' });
+
+    expect(result.ticket).toBe('ticket-retry');
+    expect(authCalls).toBe(2);
+    expect(ticketAuthorizations).toEqual(['Bearer bearer-1', 'Bearer bearer-2']);
+  });
+
+  it('clears a stale stored web session after a cookie-less 5.0 handshake succeeds', async () => {
+    const webSessionStore = {
+      load: vi.fn(async () => JSON.stringify({
+        cookies: [{ name: 'sessionid', value: 'stale-session', domain: 'jumpserver.example.com', path: '/' }]
+      })),
+      save: vi.fn(async () => undefined),
+      clear: vi.fn(async () => undefined)
+    };
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/api/v1/authentication/auth/')) {
+        return new Response(JSON.stringify({ token: 'bearer-1' }), { status: 200 });
+      }
+      if (url.includes('/api/v1/settings/client/versions/')) {
+        return new Response(JSON.stringify(['5.0.0']), { status: 200 });
+      }
+      if (url.includes('/koko/api/connect-ticket/')) {
+        return new Response(JSON.stringify({ ticket: 'ticket-1', token_id: 'token-1' }), { status: 201 });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+    let attempts = 0;
+    const wsFactory = vi.fn(async (_url: string, opts: any) => {
+      attempts++;
+      if (attempts === 1) {
+        // The restored Cookie is stale: KoKo rejects the cookie handshake.
+        expect(opts.headers.Cookie).toContain('sessionid=stale-session');
+        throw new Error('Unexpected server response: 401 Unauthorized');
+      }
+      return { send: vi.fn(), close: vi.fn(), on: vi.fn() } as any;
+    });
+
+    const client = new JumpServerClient(settings, fetchMock as any, { webSessionStore });
+    await client.openKokoWebSocket({ endpoint, tokenId: 'token-1', cols: 80, rows: 24, webSocketFactory: wsFactory });
+
+    expect(attempts).toBe(2);
+    expect(webSessionStore.clear).toHaveBeenCalledTimes(1);
+    expect(client.hasWebSession()).toBe(false);
+  });
+
+  it('refreshes the REST Bearer when getClientVersions hits a 401', async () => {
+    let authCalls = 0;
+    let versionCalls = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/api/v1/authentication/auth/')) {
+        authCalls++;
+        return new Response(JSON.stringify({ token: `bearer-${authCalls}` }), { status: 200 });
+      }
+      if (url.includes('/api/v1/settings/client/versions/')) {
+        versionCalls++;
+        if (versionCalls === 1) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        expect(String((init?.headers as Record<string, string>)?.Authorization)).toBe('Bearer bearer-2');
+        return new Response(JSON.stringify(['5.0.0']), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const client = new JumpServerClient(settings, fetchMock as any);
+    await expect(client.getClientVersions()).resolves.toEqual(['5.0.0']);
+    expect(authCalls).toBe(2);
+    expect(versionCalls).toBe(2);
   });
 });

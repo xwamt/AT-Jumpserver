@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
-import { extractProtocolNames, resolveFirstUsableAccount, type KokoWebSocket } from '../jumpserver/JumpServerClient';
-import type { JumpServerAccountRef, JumpServerConnectionProtocol } from '../jumpserver/types';
+import {
+  extractProtocolNames,
+  resolveUsableAccounts,
+  type KokoWebSocket
+} from '../jumpserver/JumpServerClient';
+import { accountRefKey, type JumpServerAccountRef, type JumpServerConnectionProtocol } from '../jumpserver/types';
 import {
   decodeSftpRaw,
   encodeSftpRaw,
@@ -10,7 +14,7 @@ import {
   type KokoSftpMessage,
   type SftpCommand
 } from './SftpProtocol';
-import type { JumpServerSftpEntry, SftpListDirectoryOptions, SftpUploadProgress } from './SftpTypes';
+import type { JumpServerSftpEntry, SftpListDirectoryOptions, SftpStatOptions, SftpUploadProgress } from './SftpTypes';
 import { log } from '../utils/logger';
 
 /**
@@ -47,6 +51,13 @@ export const SFTP_LIST_CACHE_TTL_MS = 1500;
  * KoKo's own web UI slices at a comparable size (5-10 MiB).
  */
 export const SFTP_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Directory listings retained per session. A read-only walk of a deep tree can
+ * touch thousands of directories; without a cap the Map grows for the whole
+ * lifetime of the SFTP connection.
+ */
+export const SFTP_LIST_CACHE_MAX_ENTRIES = 128;
 
 /**
  * A download that has to come back as one in-memory Buffer (directory zips via
@@ -130,6 +141,19 @@ export class JumpServerSftpSession {
     asset: JumpServerSftpSessionAsset;
     client: JumpServerSftpSessionClient;
     getReusableTokenId?: () => string | undefined | Promise<string | undefined>;
+    /**
+     * The account the user chose for this asset's terminal. SFTP is opened
+     * lazily from that terminal, so a session created with its own token must
+     * use the same account rather than JumpServer's first listed one.
+     */
+    resolvePreferredAccountKey?: () => string | undefined;
+    /**
+     * Resolves `@INPUT` credentials. The extension wires this to the
+     * terminal's in-memory session credentials first, then an input box.
+     */
+    resolveInputAccount?: (
+      asset: JumpServerSftpSessionAsset
+    ) => Promise<{ username: string; password?: string } | undefined>;
   }) {}
 
   async connect(): Promise<void> {
@@ -138,7 +162,24 @@ export class JumpServerSftpSession {
     if (!protocols.includes('sftp')) {
       throw new Error('Selected asset does not expose SFTP protocol.');
     }
-    const account = resolveFirstUsableAccount(detail);
+    const accounts = resolveUsableAccounts(detail);
+    if (accounts.length === 0) {
+      throw new Error('No usable JumpServer account was returned for this asset.');
+    }
+    let account = accounts[0];
+    const preferredKey = this.input.resolvePreferredAccountKey?.();
+    if (preferredKey) {
+      const preferred = accounts.find((candidate) => accountRefKey(candidate) === preferredKey);
+      if (preferred) {
+        account = preferred;
+      }
+    }
+    if (account.kind === 'alias' && account.alias === '@INPUT' && !account.inputUsername) {
+      const credentials = await this.input.resolveInputAccount?.(this.input.asset);
+      if (credentials) {
+        account = { ...account, inputUsername: credentials.username, inputSecret: credentials.password };
+      }
+    }
     let tokenId: string | undefined;
     let fromReusable = false;
     if (typeof this.input.getReusableTokenId === 'function') {
@@ -349,12 +390,21 @@ export class JumpServerSftpSession {
     }
   }
 
-  async stat(path: string): Promise<{ size: number; modifiedAt: number }> {
+  async stat(path: string, options?: SftpStatOptions): Promise<{ size: number; modifiedAt: number }> {
+    const bypassCache = options?.bypassCache ?? false;
+    if (path === '/') {
+      // `/` has no parent listing to search and no name to match. Listing the
+      // root itself is the connectivity check, and its own stat is synthesized:
+      // without this branch every stat('/') threw "Remote path not found: /".
+      await this.listPath('/', { updateCurrentPath: false, bypassCache });
+      return { size: 0, modifiedAt: 0 };
+    }
     const parent = path.replace(/\/+[^/]*$/, '') || '/';
     const name = path.split('/').filter(Boolean).pop();
     // Statting a file is a lookup, not a navigation: the parent listing must
-    // not become the session's working directory.
-    const entries = await this.listPath(parent, { updateCurrentPath: false, bypassCache: false });
+    // not become the session's working directory. Conflict detection passes
+    // bypassCache so a 1.5s-old directory listing cannot hide a remote edit.
+    const entries = await this.listPath(parent, { updateCurrentPath: false, bypassCache });
     const entry = entries.find((item) => item.name === name || item.path === path);
     if (!entry) {
       throw new Error(`Remote path not found: ${path}`);
@@ -366,6 +416,10 @@ export class JumpServerSftpSession {
     if (!options.bypassCache) {
       const cached = this.listCache.get(path);
       if (cached && Date.now() - cached.at <= SFTP_LIST_CACHE_TTL_MS) {
+        // Map order is the LRU order: re-insert on every hit so the entries
+        // least recently used are the ones evicted when the cap is reached.
+        this.listCache.delete(path);
+        this.listCache.set(path, cached);
         if (options.updateCurrentPath) {
           this.currentPath = cached.resolvedPath;
         }
@@ -376,17 +430,38 @@ export class JumpServerSftpSession {
     const resolvedPath = message.current_path || path || this.currentPath;
     const entries = normalizeSftpEntries(resolvedPath, JSON.parse(message.data || '[]'));
     const cacheEntry = { at: Date.now(), resolvedPath, entries };
-    this.listCache.set(path, cacheEntry);
+    this.rememberListCache(path, cacheEntry);
     if (resolvedPath !== path) {
       // KoKo answers with the resolved absolute path ('.' or a symlink may
       // differ from what was asked); a follow-up by that name is the same
       // listing and must hit the same entry.
-      this.listCache.set(resolvedPath, cacheEntry);
+      this.rememberListCache(resolvedPath, cacheEntry);
     }
     if (options.updateCurrentPath) {
       this.currentPath = resolvedPath;
     }
     return entries;
+  }
+
+  private rememberListCache(
+    path: string,
+    entry: { at: number; resolvedPath: string; entries: JumpServerSftpEntry[] }
+  ): void {
+    this.listCache.delete(path);
+    this.listCache.set(path, entry);
+    const now = Date.now();
+    for (const [cachedPath, cached] of this.listCache) {
+      if (now - cached.at > SFTP_LIST_CACHE_TTL_MS) {
+        this.listCache.delete(cachedPath);
+      }
+    }
+    while (this.listCache.size > SFTP_LIST_CACHE_MAX_ENTRIES) {
+      const oldest = this.listCache.keys().next().value as string | undefined;
+      if (oldest === undefined) {
+        break;
+      }
+      this.listCache.delete(oldest);
+    }
   }
 
   async readFile(path: string, maxBytes: number): Promise<Buffer> {
@@ -598,6 +673,12 @@ export class JumpServerSftpSession {
       return;
     }
     if (message.type === 'SFTP_BINARY') {
+      // A bounded read that already has every byte it will keep must not pay
+      // for base64 decoding or a Buffer allocation on the remaining frames of
+      // a multi-megabyte download.
+      if (pending.maxBytes !== undefined && pending.keptBytes >= pending.maxBytes) {
+        return;
+      }
       const chunk = decodeSftpRaw(message.raw);
       const sink = pending.sink;
       if (sink) {

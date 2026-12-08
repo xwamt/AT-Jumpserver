@@ -76,6 +76,28 @@ describe('JumpServerConfigPanel', () => {
     expect(body).not.toContain('super-secret');
   });
 
+  it('renders authentication mode and Access Key fields', () => {
+    const body = renderJumpServerConfigBody({
+      id: FIXED_BASTION_ID,
+      name: 'prod',
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: 'org-1',
+      username: 'alan',
+      verifyTls: true,
+      authMode: 'accessKey',
+      accessKeyId: 'ak-123',
+      updatedAt: 1
+    });
+
+    expect(body).toContain('name="authMode"');
+    expect(body).toContain('value="accessKey"');
+    expect(body).toContain('name="accessKeyId"');
+    expect(body).toContain('value="ak-123"');
+    expect(body).toContain('name="accessKeySecret"');
+    expect(body).toContain('data-auth-field="password"');
+    expect(body).toContain('data-auth-field="accessKey"');
+  });
+
   it('omits hidden bastionId when adding and includes it when editing', () => {
     expect(renderJumpServerConfigBody()).not.toContain('name="bastionId"');
     expect(renderJumpServerConfigBody()).toContain('name="displayName"');
@@ -166,6 +188,39 @@ describe('JumpServerConfigPanel', () => {
     expect(vscode.window.showInformationMessage).toHaveBeenCalledWith('JumpServer configuration saved.');
   });
 
+  it('rejects Access Key saves that have no key id or secret', async () => {
+    const panelHost = createPanel();
+    const saveBastion = vi.fn();
+    vi.spyOn(vscode.window, 'createWebviewPanel').mockReturnValue(panelHost.panel);
+
+    await JumpServerConfigPanel.open(
+      extensionContext(),
+      { getBastion: async () => undefined, saveBastion },
+      { mode: 'add' },
+      idFactory
+    );
+    await panelHost.fireMessage({
+      type: 'save',
+      payload: {
+        displayName: '',
+        bastionId: '',
+        baseUrl: 'https://jms.prod.example.com/',
+        orgId: '',
+        username: 'alan',
+        password: '',
+        verifyTls: true,
+        authMode: 'accessKey',
+        accessKeyId: '',
+        accessKeySecret: ''
+      }
+    });
+
+    expect(saveBastion).not.toHaveBeenCalled();
+    expect(panelHost.panel.webview.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'saveError', message: expect.stringContaining('Access Key ID') })
+    );
+  });
+
   it('prefills an existing bastion and saves under that id', async () => {
     const panelHost = createPanel();
     const saveBastion = vi.fn();
@@ -176,6 +231,8 @@ describe('JumpServerConfigPanel', () => {
       orgId: 'org-1',
       username: 'alan',
       verifyTls: true,
+      authMode: 'password' as const,
+      accessKeyId: '',
       updatedAt: 1
     }));
     vi.spyOn(vscode.window, 'createWebviewPanel').mockReturnValue(panelHost.panel);
@@ -481,6 +538,8 @@ describe('JumpServerConfigPanel', () => {
           orgId: 'org-1',
           username: 'alan',
           verifyTls: true,
+          authMode: 'password' as const,
+          accessKeyId: '',
           updatedAt: 1
         }),
         saveBastion: async () => undefined,

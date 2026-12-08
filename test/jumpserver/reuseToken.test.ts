@@ -145,6 +145,31 @@ describe('A3: connection-token reuse for SFTP', () => {
     );
   });
 
+  it('Step 4b: skips the reuse PATCH once the client reports token reuse is unsupported', async () => {
+    const socket = new FakeSocket();
+    const markTokenReusable = vi.fn().mockResolvedValue(false);
+    const client = {
+      getAssetDetail: vi.fn().mockResolvedValue(assetDetail('ssh')),
+      createConnectionToken: vi.fn().mockResolvedValue({ id: 'token-1' }),
+      markTokenReusable,
+      canReuseConnectionToken: () => false,
+      getSmartEndpoint: vi.fn().mockResolvedValue({ host: 'koko.example.com', https_port: 443 }),
+      openKokoWebSocket: vi.fn().mockResolvedValue(socket)
+    };
+
+    const session = new JumpServerSession({
+      asset: { id: 'asset-1', name: 'server-1' },
+      connectionKind: 'ssh',
+      client: client as any,
+      events: { output: vi.fn(), status: vi.fn(), error: vi.fn() }
+    });
+
+    await session.connect();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(markTokenReusable).not.toHaveBeenCalled();
+  });
+
   it('Step 5: when token has personal_credential_id, markTokenReusable is NOT called', async () => {
     const socket = new FakeSocket();
     const markTokenReusable = vi.fn().mockResolvedValue(true);

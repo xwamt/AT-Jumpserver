@@ -7,6 +7,7 @@ import {
   JumpServerSftpSession,
   SFTP_HEARTBEAT_INTERVAL_MS,
   SFTP_HEARTBEAT_TIMEOUT_MS,
+  SFTP_LIST_CACHE_MAX_ENTRIES,
   SFTP_UPLOAD_CHUNK_BYTES,
   type JumpServerSftpSessionClient
 } from '../../src/sftp/JumpServerSftpSession';
@@ -38,6 +39,7 @@ afterEach(async () => {
 
 function client(socket: FakeSocket): JumpServerSftpSessionClient & {
   createConnectionToken: ReturnType<typeof vi.fn>;
+  getAssetDetail: ReturnType<typeof vi.fn>;
 } {
   return {
     getAssetDetail: vi.fn(async () => ({
@@ -85,6 +87,72 @@ describe('JumpServerSftpSession', () => {
     expect(fakeClient.createConnectionToken).toHaveBeenCalledWith({
       assetId: 'asset-1',
       account: { kind: 'managed', id: 'account-1', username: 'root', hasSecret: true },
+      protocol: 'sftp',
+      connectMethod: 'web_sftp'
+    });
+  });
+
+  it('creates its own token with the terminal-selected account instead of the first one', async () => {
+    const socket = new FakeSocket();
+    const fakeClient = client(socket);
+    fakeClient.getAssetDetail.mockResolvedValue({
+      permed_protocols: [{ name: 'sftp' }],
+      permed_accounts: [
+        { id: 'account-1', username: 'root', has_secret: true },
+        { id: 'account-2', username: 'deploy', has_secret: true }
+      ]
+    });
+    const session = new JumpServerSftpSession({
+      asset: { id: 'asset-1', name: 'web-1' },
+      client: fakeClient,
+      resolvePreferredAccountKey: () => 'managed:account-2'
+    });
+
+    const connect = session.connect();
+    await flushPromises();
+    socket.emitMessage({ id: 'ws-1', type: 'CONNECT', data: '{}' });
+    await connect;
+
+    expect(fakeClient.createConnectionToken).toHaveBeenCalledWith({
+      assetId: 'asset-1',
+      account: { kind: 'managed', id: 'account-2', username: 'deploy', hasSecret: true },
+      protocol: 'sftp',
+      connectMethod: 'web_sftp'
+    });
+  });
+
+  it('carries in-memory @INPUT credentials into a rebuilt SFTP token', async () => {
+    const socket = new FakeSocket();
+    const fakeClient = client(socket);
+    fakeClient.getAssetDetail.mockResolvedValue({
+      permed_protocols: [{ name: 'sftp' }],
+      permed_accounts: [{ id: 'input-1', alias: '@INPUT' }]
+    });
+    const resolveInputAccount = vi.fn(async () => ({ username: 'alice', password: 's3cret' }));
+    const session = new JumpServerSftpSession({
+      asset: { id: 'asset-1', name: 'web-1' },
+      client: fakeClient,
+      resolvePreferredAccountKey: () => 'alias:@INPUT',
+      resolveInputAccount
+    });
+
+    const connect = session.connect();
+    await vi.waitFor(() => expect(socket.listenerCount('message')).toBe(1));
+    socket.emitMessage({ id: 'ws-1', type: 'CONNECT', data: '{}' });
+    await connect;
+
+    expect(resolveInputAccount).toHaveBeenCalledTimes(1);
+    expect(fakeClient.createConnectionToken).toHaveBeenCalledWith({
+      assetId: 'asset-1',
+      account: {
+        kind: 'alias',
+        alias: '@INPUT',
+        id: 'input-1',
+        username: undefined,
+        hasSecret: undefined,
+        inputUsername: 'alice',
+        inputSecret: 's3cret'
+      },
       protocol: 'sftp',
       connectMethod: 'web_sftp'
     });
@@ -146,6 +214,75 @@ describe('JumpServerSftpSession', () => {
     socket.emitMessage({ id: sent.id, type: 'SFTP_DATA', cmd: 'download', data: 'big.txt' });
 
     await expect(read).resolves.toEqual(Buffer.from('01234567'));
+  });
+
+  it('stops decoding binary frames once maxBytes is reached', async () => {
+    const socket = new FakeSocket();
+    const session = new JumpServerSftpSession({ asset: { id: 'asset-1', name: 'web-1' }, client: client(socket) });
+    const connect = session.connect();
+    await flushPromises();
+    socket.emitMessage({ id: 'ws-1', type: 'CONNECT', data: '{}' });
+    await connect;
+
+    const read = session.readFile('/tmp/big.txt', 8);
+    const sent = JSON.parse(String(socket.send.mock.calls.at(-1)?.[0]));
+    const base64Decodes = vi.spyOn(Buffer, 'from');
+    try {
+      socket.emitMessage({
+        id: sent.id,
+        type: 'SFTP_BINARY',
+        cmd: 'download',
+        raw: Buffer.from('0123456789ABCDEF').toString('base64')
+      });
+      const decodeCalls = base64Decodes.mock.calls as unknown as Array<[unknown, unknown?]>;
+      const decodesAfterFirstFrame = decodeCalls.filter(([, encoding]) => encoding === 'base64').length;
+      expect(decodesAfterFirstFrame).toBe(1);
+
+      // The cap is full: this frame must be dropped before decodeSftpRaw.
+      socket.emitMessage({
+        id: sent.id,
+        type: 'SFTP_BINARY',
+        cmd: 'download',
+        raw: Buffer.alloc(1024 * 1024, 0x41).toString('base64')
+      });
+      const decodesAfterOverflowFrame = decodeCalls.filter(([, encoding]) => encoding === 'base64').length;
+      expect(decodesAfterOverflowFrame).toBe(decodesAfterFirstFrame);
+
+      socket.emitMessage({ id: sent.id, type: 'SFTP_DATA', cmd: 'download', data: 'big.txt' });
+      await expect(read).resolves.toEqual(Buffer.from('01234567'));
+    } finally {
+      base64Decodes.mockRestore();
+    }
+  });
+
+  it('bounds the directory list cache and keeps recently used entries', async () => {
+    const socket = new FakeSocket();
+    const session = await openSession(socket);
+
+    for (let index = 0; index < SFTP_LIST_CACHE_MAX_ENTRIES + 10; index += 1) {
+      const path = `/dir-${index}`;
+      const listing = session.listDirectory(path);
+      const sent = JSON.parse(String(socket.send.mock.calls.at(-1)?.[0]));
+      socket.emitMessage({
+        id: sent.id,
+        type: 'SFTP_DATA',
+        cmd: 'list',
+        current_path: path,
+        data: JSON.stringify([{ name: `file-${index}`, size: index, mod_time: index }])
+      });
+      await listing;
+    }
+
+    expect((session as unknown as { listCache: Map<string, unknown> }).listCache.size).toBe(
+      SFTP_LIST_CACHE_MAX_ENTRIES
+    );
+
+    // A cache hit refreshes LRU order; asking again must not send a list.
+    const hitsBefore = socket.send.mock.calls.length;
+    await expect(session.listDirectory('/dir-10')).resolves.toEqual([
+      { name: 'file-10', path: '/dir-10/file-10', type: 'file', size: 10, modifiedAt: 10 }
+    ]);
+    expect(socket.send.mock.calls.length).toBe(hitsBefore);
   });
 
   it('uploads with KoKo numeric upload ids and offset payload', async () => {
@@ -248,6 +385,64 @@ describe('JumpServerSftpSession', () => {
       data: JSON.stringify([{ name: 'passwd', size: 43, mod_time: 8 }])
     });
     await expect(statAfterMkdir).resolves.toEqual({ size: 43, modifiedAt: 8 });
+  });
+
+  it('stats the root by listing it instead of throwing remote path not found', async () => {
+    const socket = new FakeSocket();
+    const session = new JumpServerSftpSession({ asset: { id: 'asset-1', name: 'web-1' }, client: client(socket) });
+    const connect = session.connect();
+    await flushPromises();
+    socket.emitMessage({ id: 'ws-1', type: 'CONNECT', data: '{}' });
+    await connect;
+
+    const stat = session.stat('/');
+    const sent = JSON.parse(String(socket.send.mock.calls.at(-1)?.[0]));
+    expect(sent).toMatchObject({ type: 'SFTP_DATA', cmd: 'list' });
+    expect(JSON.parse(sent.data)).toEqual({ path: '/' });
+    socket.emitMessage({
+      id: sent.id,
+      type: 'SFTP_DATA',
+      cmd: 'list',
+      current_path: '/',
+      data: JSON.stringify([{ name: 'etc', is_dir: true }])
+    });
+
+    await expect(stat).resolves.toEqual({ size: 0, modifiedAt: 0 });
+  });
+
+  it('bypasses the list cache when stat is asked for conflict detection', async () => {
+    const socket = new FakeSocket();
+    const session = new JumpServerSftpSession({ asset: { id: 'asset-1', name: 'web-1' }, client: client(socket) });
+    const connect = session.connect();
+    await flushPromises();
+    socket.emitMessage({ id: 'ws-1', type: 'CONNECT', data: '{}' });
+    await connect;
+
+    const first = session.stat('/etc/passwd');
+    let sent = JSON.parse(String(socket.send.mock.calls.at(-1)?.[0]));
+    socket.emitMessage({
+      id: sent.id,
+      type: 'SFTP_DATA',
+      cmd: 'list',
+      current_path: '/etc',
+      data: JSON.stringify([{ name: 'passwd', size: 42, mod_time: 7 }])
+    });
+    await expect(first).resolves.toEqual({ size: 42, modifiedAt: 7 });
+
+    const sendsBefore = socket.send.mock.calls.length;
+    const second = session.stat('/etc/passwd', { bypassCache: true });
+    // A fresh `list` frame must go out inside the 1500ms TTL window.
+    expect(socket.send.mock.calls.length).toBe(sendsBefore + 1);
+    sent = JSON.parse(String(socket.send.mock.calls.at(-1)?.[0]));
+    socket.emitMessage({
+      id: sent.id,
+      type: 'SFTP_DATA',
+      cmd: 'list',
+      current_path: '/etc',
+      data: JSON.stringify([{ name: 'passwd', size: 43, mod_time: 8 }])
+    });
+
+    await expect(second).resolves.toEqual({ size: 43, modifiedAt: 8 });
   });
 
   it('rejects pending commands on CLOSE', async () => {

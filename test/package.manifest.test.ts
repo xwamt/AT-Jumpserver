@@ -8,7 +8,7 @@ describe('AT JumpServer Terminal manifest', () => {
   it('declares JumpServer terminal, SFTP file commands, and MCP install command', () => {
     expect(manifest.name).toBe('at-jumpserver-terminal');
     expect(manifest.displayName).toBe('%atJumpServer.displayName%');
-    expect(manifest.version).toBe('0.2.2');
+    expect(manifest.version).toBe('0.2.3');
     expect(manifest.contributes.viewsContainers.activitybar[0].id).toBe('jumpserverManager');
     expect(manifest.contributes.viewsContainers.activitybar[0].icon).toBe('media/at-terminal-activity.svg');
 
@@ -133,7 +133,21 @@ describe('AT JumpServer Terminal manifest', () => {
     expect(copyHostIpMenu.when).toContain('jumpserverAsset');
     expect(copyHostIpMenu.when).toContain('jumpserverMysqlAsset');
     expect(copyHostIpMenu.when).toContain('jumpserverRedisAsset');
+    expect(copyHostIpMenu.when).toContain('jumpserverK8sAsset');
+    expect(copyHostIpMenu.when).toContain('jumpserverTelnetAsset');
     expect(copyHostIpMenu.when).toContain('jumpserverUnsupportedAsset');
+  });
+
+  it('offers Connect With Account for Kubernetes and Telnet Web CLI assets', () => {
+    const menu = manifest.contributes.menus['view/item/context'].find(
+      (item: { command: string }) => item.command === 'jumpserverManager.connectWithAccount'
+    );
+    expect(menu).toMatchObject({ group: '1_connect@1' });
+    expect(menu.when).toContain('jumpserverAsset');
+    expect(menu.when).toContain('jumpserverMysqlAsset');
+    expect(menu.when).toContain('jumpserverRedisAsset');
+    expect(menu.when).toContain('jumpserverK8sAsset');
+    expect(menu.when).toContain('jumpserverTelnetAsset');
   });
 
   it('does not show a standalone Open Files action on assets', () => {

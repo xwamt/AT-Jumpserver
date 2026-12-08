@@ -11,6 +11,8 @@ const b1Bastion = {
   orgId: '',
   username: 'a',
   verifyTls: true,
+  authMode: 'password' as const,
+  accessKeyId: '',
   updatedAt: 1
 };
 
@@ -42,8 +44,8 @@ describe('JumpServerTreeProvider', () => {
   it('uses one root per bastion and unique ids when asset ids collide', async () => {
     const provider = new JumpServerTreeProvider({
       listBastions: async () => [
-        { id: prod, name: 'Prod JMS', baseUrl: 'https://prod.example.com', orgId: '', username: 'a', verifyTls: true, updatedAt: 1 },
-        { id: testId, name: 'Test JMS', baseUrl: 'https://test.example.com', orgId: '', username: 'a', verifyTls: true, updatedAt: 1 }
+        { id: prod, name: 'Prod JMS', baseUrl: 'https://prod.example.com', orgId: '', username: 'a', verifyTls: true, authMode: 'password' as const, accessKeyId: '', updatedAt: 1 },
+        { id: testId, name: 'Test JMS', baseUrl: 'https://test.example.com', orgId: '', username: 'a', verifyTls: true, authMode: 'password' as const, accessKeyId: '', updatedAt: 1 }
       ],
       listCachedAssets: async () => [shared(prod, 'prod-web'), shared(testId, 'test-web')],
       listCachedAssetNodes: async () => []
@@ -252,6 +254,56 @@ describe('JumpServerTreeProvider', () => {
     expect(postgresql.iconPath).toEqual(new vscode.ThemeIcon('circle-slash'));
   });
 
+  it('marks Kubernetes and Telnet Web CLI assets as connectable', () => {
+    const k8s = new AssetTreeItem({
+      id: 'k8s-1',
+      name: 'k8s-1',
+      address: 'k8s.example.com',
+      platform: 'Kubernetes',
+      category: 'k8s',
+      type: 'k8s',
+      zoneName: '',
+      nodePath: [],
+      protocolNames: ['k8s'],
+      bastionId: 'b1', raw: {}
+    });
+    const kubernetes = new AssetTreeItem({
+      id: 'k8s-2',
+      name: 'k8s-2',
+      address: 'k8s2.example.com',
+      platform: 'Kubernetes',
+      category: 'k8s',
+      type: 'kubernetes',
+      zoneName: '',
+      nodePath: [],
+      protocolNames: ['kubernetes'],
+      bastionId: 'b1', raw: {}
+    });
+    const telnet = new AssetTreeItem({
+      id: 'telnet-1',
+      name: 'telnet-1',
+      address: 'telnet.example.com',
+      platform: 'Telnet',
+      category: 'host',
+      type: 'telnet',
+      zoneName: '',
+      nodePath: [],
+      protocolNames: ['telnet'],
+      bastionId: 'b1', raw: {}
+    });
+
+    expect(getAssetOpenKind(k8s.asset)).toBe('k8s');
+    expect(k8s.contextValue).toBe('jumpserverK8sAsset');
+    expect(k8s.iconPath).toEqual(new vscode.ThemeIcon('symbol-namespace'));
+    expect(k8s.description).toBe('k8s.example.com - Kubernetes');
+    expect(getAssetOpenKind(kubernetes.asset)).toBe('k8s');
+    expect(kubernetes.contextValue).toBe('jumpserverK8sAsset');
+    expect(getAssetOpenKind(telnet.asset)).toBe('telnet');
+    expect(telnet.contextValue).toBe('jumpserverTelnetAsset');
+    expect(telnet.iconPath).toEqual(new vscode.ThemeIcon('terminal'));
+    expect(telnet.description).toBe('telnet.example.com - Telnet');
+  });
+
   it('assigns distinct ThemeIcons to bastion and group tree items', () => {
     const bastionItem = new BastionTreeItem(b1Bastion);
     const groupItem = new GroupTreeItem(['Production'], 'b1');
@@ -364,5 +416,57 @@ describe('JumpServerTreeProvider', () => {
     await provider.getChildren(bastionRoot);
     expect(listCachedAssets).toHaveBeenCalledTimes(2);
     expect(listCachedAssetNodes).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes the root list when a new bastion is added', async () => {
+    const secondBastion = { ...b1Bastion, id: 'b2', name: 'New JMS' };
+    let bastions = [b1Bastion];
+    const provider = new JumpServerTreeProvider({
+      listBastions: async () => bastions,
+      listCachedAssets: async () => [],
+      listCachedAssetNodes: async () => [],
+      listAssetTrustOverrides: async () => ({})
+    });
+    const rootEvents: unknown[] = [];
+    provider.onDidChangeTreeData((event) => rootEvents.push(event));
+    await provider.getChildren();
+
+    bastions = [b1Bastion, secondBastion];
+    await provider.refreshBastion('b2');
+
+    expect(rootEvents).toEqual([undefined]);
+  });
+
+  it('refreshes only the target bastion index', async () => {
+    const secondBastion = { ...b1Bastion, id: 'b2', name: 'Test JMS' };
+    const calls = new Map<string, number>();
+    const count = (bastionId?: string) => {
+      if (bastionId) {
+        calls.set(bastionId, (calls.get(bastionId) ?? 0) + 1);
+      }
+      return [];
+    };
+    const provider = new JumpServerTreeProvider({
+      listBastions: async () => [b1Bastion, secondBastion],
+      listCachedAssets: async (bastionId?: string) => count(bastionId),
+      listCachedAssetNodes: async (bastionId?: string) => {
+        count(bastionId);
+        return [];
+      },
+      listAssetTrustOverrides: async () => ({})
+    });
+
+    const [firstBastion, secondBastionItem] = await provider.getChildren();
+    await provider.getChildren(firstBastion);
+    await provider.getChildren(secondBastionItem);
+    expect(calls.get('b1')).toBe(2);
+    expect(calls.get('b2')).toBe(2);
+
+    await provider.refreshBastion('b1');
+    await provider.getChildren(firstBastion);
+    await provider.getChildren(secondBastionItem);
+
+    expect(calls.get('b1')).toBe(4);
+    expect(calls.get('b2')).toBe(2);
   });
 });

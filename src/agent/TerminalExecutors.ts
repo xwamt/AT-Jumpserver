@@ -70,6 +70,15 @@ export interface RedisCommandExecutionResult {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+
+/**
+ * Redis markers are echoed back by redis-cli. A 12-hex id is already unique
+ * per invocation and keeps the marker short enough that a narrow terminal
+ * wrapping the echo at a space cannot split it onto a line of its own.
+ */
+function redisExecutionId(factory?: () => string): string {
+  return factory?.() ?? randomUUID().replaceAll('-', '').slice(0, 12);
+}
 /**
  * The hub invoke times out at 120 s and then fails over to another window,
  * re-executing the command. Cap executor timeouts below that so a long command
@@ -199,7 +208,7 @@ export class MysqlCliExecutor {
       assetId: input.assetId,
       assetName: input.assetName,
       sql: input.sql,
-      output: stripAnsi(trimBeforeMarker(collected.output, startMarker)),
+      output: stripAnsi(trimMysqlLeadingTableBorder(trimBeforeMarker(collected.output, startMarker))),
       durationMs: Date.now() - started,
       timedOut: collected.timedOut,
       truncated: collected.truncated,
@@ -212,7 +221,7 @@ export class RedisCliExecutor {
   constructor(private readonly options: { idFactory?: () => string } = {}) {}
 
   async execute(input: RedisCommandExecutionInput): Promise<RedisCommandExecutionResult> {
-    const id = this.options.idFactory?.() ?? randomUUID().replaceAll('-', '');
+    const id = redisExecutionId(this.options.idFactory);
     const startMarker = `__JMS_REDIS_START_${id}__`;
     const endMarker = `__JMS_REDIS_END_${id}__`;
     const timeoutMs = clamp(input.timeoutMs, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
@@ -287,12 +296,80 @@ export function wrapShellCommand(command: string, cwd: string | undefined, id: s
 
 /** Drop comment-only lines and join onto one shell line (avoids PS2 continuations). */
 export function normalizeShellCommand(command: string): string {
-  const lines = command
-    .replace(/\r\n/g, '\n')
-    .split('\n')
+  const normalized = command.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  if (needsLiteralNewlines(normalized, lines)) {
+    // Here-docs, line continuations and multi-line quotes are syntax that a
+    // `; ` join destroys. `eval '...'` accepts embedded newlines verbatim.
+    return stripCommentLines(lines).join('\n');
+  }
+  return lines
     .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('#'));
-  return lines.join('; ');
+    .filter((line) => line.length > 0 && !line.startsWith('#'))
+    .join('; ');
+}
+
+const HEREDOC_START = /<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/;
+
+function needsLiteralNewlines(text: string, lines: string[]): boolean {
+  if (HEREDOC_START.test(text)) {
+    return true;
+  }
+  if (lines.some((line) => /\\\s*$/.test(line))) {
+    return true;
+  }
+  // Check per line: a legal multi-line quoted script is balanced over the
+  // whole text but has an unclosed quote on its opening line, and joining it
+  // with `; ` corrupts it.
+  return lines.some((line) => hasUnclosedQuote(line));
+}
+
+/** Tracks here-doc bodies so a `#` line inside a script is not treated as a comment. */
+function stripCommentLines(lines: string[]): string[] {
+  const kept: string[] = [];
+  let heredocEnd: string | undefined;
+  let quote: '"' | "'" | undefined;
+  for (const line of lines) {
+    if (heredocEnd) {
+      kept.push(line);
+      if (line.trim() === heredocEnd) {
+        heredocEnd = undefined;
+      }
+      continue;
+    }
+    // A `#` line inside a multi-line quoted script is content, not a comment.
+    if (!quote && line.trim().startsWith('#')) {
+      continue;
+    }
+    kept.push(line);
+    quote = advanceQuoteState(line, quote);
+    const heredoc = line.match(HEREDOC_START);
+    if (heredoc && !quote) {
+      heredocEnd = heredoc[1];
+    }
+  }
+  return kept;
+}
+
+function hasUnclosedQuote(text: string): boolean {
+  return advanceQuoteState(text, undefined) !== undefined;
+}
+
+function advanceQuoteState(text: string, initial: '"' | "'" | undefined): '"' | "'" | undefined {
+  let quote = initial;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote) {
+      if (char === quote && text[index - 1] !== '\\') {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+    }
+  }
+  return quote;
 }
 
 function quotePosix(value: string): string {
@@ -314,7 +391,28 @@ function escapeRegExp(value: string): string {
  */
 export function ensureSemicolon(sql: string): string {
   const trimmed = sql.trim();
-  return trimmed.endsWith(';') ? trimmed : `${trimmed};`;
+  // `\G` / `\g` are mysql-client terminators. Appending `;` turns them into
+  // `\G;`, which MySQL reports as "No query specified".
+  return trimmed.endsWith(';') || /\\[Gg]$/.test(trimmed) ? trimmed : `${trimmed};`;
+}
+
+function trimMysqlLeadingTableBorder(text: string): string {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  let index = 0;
+  while (index < lines.length) {
+    const trimmed = lines[index].trim();
+    // The marker sits in a table cell, so the slice starts with its trailing
+    // `|` immediately before the border row.
+    if (trimmed === '|' && index + 1 < lines.length && /^[+-]+$/.test(lines[index + 1].trim())) {
+      index += 1;
+      continue;
+    }
+    if (trimmed !== '' && !/^[+-]+$/.test(trimmed)) {
+      break;
+    }
+    index += 1;
+  }
+  return lines.slice(index).join('\n');
 }
 
 function trimBeforeMarker(text: string, marker: string): string {
@@ -348,7 +446,10 @@ function findStandaloneRedisMarker(text: string, marker: string, fromIndex = 0):
       lineEnd += 1;
     }
     const line = text.slice(lineStart, lineEnd).trim();
-    if (line === marker) {
+    // redis-cli's default output quotes the ECHO reply: `"__JMS_...__"`.
+    // Prefer that exact standalone line; the unquoted form is kept for
+    // `--raw` output mode.
+    if (line === marker || line === `"${marker}"` || line === `'${marker}'`) {
       return index;
     }
     index = text.indexOf(marker, index + marker.length);
@@ -387,7 +488,11 @@ function cleanRedisCliCapture(text: string, command: string): string {
     if (/^ECHO\s+/i.test(trimmed)) {
       continue;
     }
-    if (/^__JMS_REDIS_(START|END)_[a-z0-9]+__$/i.test(trimmed)) {
+    if (/^["']$/.test(trimmed)) {
+      // Half of a quoted ECHO reply left over after slicing at the marker.
+      continue;
+    }
+    if (/^["']?__JMS_REDIS_(START|END)_[a-z0-9]+__["']?$/i.test(trimmed)) {
       continue;
     }
     kept.push(trimmed);

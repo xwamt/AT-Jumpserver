@@ -123,9 +123,59 @@ describe('createBridgeRequestHandler', () => {
         pid: process.pid,
         updatedAt: expect.any(Number),
         connectedTargets: 2,
-        toolCount: AT_JUMPSERVER_TOOL_CATALOG.length
+        toolCount: AT_JUMPSERVER_TOOL_CATALOG.length,
+        targets: [
+          { id: 't1', name: 't1', kind: 'ssh', state: 'connected' },
+          { id: 't2', name: 't2', kind: 'ssh', state: 'connected' }
+        ]
       }
     });
+  });
+
+  it('reports rich mysql/ssh targets with active flag in /health', async () => {
+    const handler = createHandler({
+      service: {
+        getTerminalContext: async () => ({
+          activeTerminal: {
+            terminalId: 'term-ro',
+            assetId: 'asset-ro',
+            assetName: 'PROD-mysql-从',
+            address: 'prod-mysql.cluster-ro.rds.amazonaws.com',
+            connectionKind: 'mysql',
+            connected: true
+          },
+          connectedTerminals: [
+            {
+              terminalId: 'term-ro',
+              assetId: 'asset-ro',
+              assetName: 'PROD-mysql-从',
+              address: 'prod-mysql.cluster-ro.rds.amazonaws.com',
+              connectionKind: 'mysql',
+              connected: true
+            }
+          ],
+          knownTerminals: []
+        })
+      }
+    });
+
+    const response = await call(handler, {
+      path: '/health',
+      token: 'secret',
+      tokenHeader: AT_SERIES_TOKEN_HEADER
+    });
+    expect(response.status).toBe(200);
+    expect((response.body as { targets: unknown }).targets).toEqual([
+      {
+        id: 'term-ro',
+        name: 'PROD-mysql-从',
+        kind: 'mysql',
+        state: 'connected',
+        endpoint: 'prod-mysql.cluster-ro.rds.amazonaws.com',
+        active: true,
+        meta: { assetId: 'asset-ro' }
+      }
+    ]);
   });
 
   it('lists tools with risk fields', async () => {

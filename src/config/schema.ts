@@ -37,6 +37,9 @@ export const jumpServerBastionSchema = z
     orgId: z.string().trim().optional().default(''),
     username: z.string().trim().min(1),
     verifyTls: z.boolean().default(true),
+    /** `password` keeps the historical behaviour; `accessKey` uses HTTP Signature. */
+    authMode: z.enum(['password', 'accessKey']).default('password'),
+    accessKeyId: z.string().trim().optional().default(''),
     updatedAt: z.number().int().nonnegative()
   })
   .strip()

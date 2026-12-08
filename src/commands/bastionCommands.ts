@@ -214,10 +214,14 @@ async function refreshBastion(
   client.setOrgId(org.id);
   const nodes = await client.listAssetNodes();
   await configManager.saveCachedAssetNodes(bastionId, nodes);
-  treeProvider.refresh();
+  await treeProvider.refreshBastion(bastionId);
   const inventory = await client.listAllAssets({ treePaths: assetPathsFromNodes(nodes) });
   await configManager.saveCachedAssets(bastionId, inventory.assets);
-  treeProvider.refresh();
+  // A manual refresh means "I changed something on the bastion": drop detail
+  // payloads (account/permission lists) cached in this long-lived client so
+  // the next connect sees the new grants instead of a five-minute-old copy.
+  client.clearAssetDetails?.();
+  await treeProvider.refreshBastion(bastionId);
   return {
     cancelled: false,
     truncated: inventory.truncated,

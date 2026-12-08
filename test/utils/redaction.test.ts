@@ -15,6 +15,13 @@ describe('JumpServer redaction', () => {
     ).toBe('Authorization: Bearer [REDACTED]; Cookie: [REDACTED]; token=[REDACTED]');
   });
 
+  it('redacts Access Key HTTP Signature headers', () => {
+    expect(
+      redactSensitiveText('Authorization: Signature keyId="ak-1",algorithm="hmac-sha256",signature="abc"')
+    ).toBe('Authorization: Signature [REDACTED]');
+    expect(redactSensitiveText('Signature: keyId="ak-1",signature="abc"')).toBe('Signature: [REDACTED]');
+  });
+
   it('redacts nested object fields by key', () => {
     expect(
       redactSensitiveValue({

@@ -7,6 +7,7 @@ import { connectionKindLabel, connectionKindProtocol, type JumpServerConnectionK
 import type { JumpServerAccountRef, JumpServerConnectionProtocol, TerminalEvents } from './types';
 import { selectConnectMethod, type ConnectMethod } from './connectMethods';
 import { detectKokoCapabilities, isKokoCookieLess } from './kokoCapability';
+import { DEFAULT_JUMPSERVER_TIMEOUTS } from './kokoEndpoints';
 
 /**
  * How often the client pings KoKo once the socket is bound. A bastion sits
@@ -30,6 +31,14 @@ export const HEARTBEAT_TIMEOUT_MS = 15_000;
  * moving and every further write is just heap the user will never get back.
  */
 export const TERMINAL_SEND_HIGH_WATER_BYTES = 1024 * 1024;
+
+/**
+ * How long KoKo may take after the WebSocket upgrade to send its `CONNECT`
+ * control frame. A TCP/WebSocket handshake that completes against a KoKo that
+ * never initializes the terminal is a half-open session: without this budget
+ * the panel would show a live terminal that silently swallows every keystroke.
+ */
+export const KOKO_CONNECT_FRAME_TIMEOUT_MS = DEFAULT_JUMPSERVER_TIMEOUTS.webSocketMs;
 
 export interface JumpServerSessionAsset {
   id: string;
@@ -58,6 +67,7 @@ export interface JumpServerSessionClient {
   }): Promise<KokoWebSocket>;
   getConnectMethods?(protocol?: string): Promise<Record<string, ConnectMethod[]>>;
   markTokenReusable?(tokenId: string): Promise<boolean>;
+  canReuseConnectionToken?(): boolean;
   getClientVersions?(): Promise<string[]>;
   getBaseUrl?(): string;
 }
@@ -81,6 +91,11 @@ export class JumpServerSession {
   private disconnectReported = false;
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   private pongTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * Guards the window between the WebSocket `open` and KoKo's `CONNECT`: the
+   * socket exists but the terminal session behind it has not been initialized.
+   */
+  private connectFrameTimer: ReturnType<typeof setTimeout> | undefined;
   /**
    * Set by dispose(). A connect() still awaiting a token or a handshake at
    * that moment must not bind - or worse, leak - whatever arrives afterwards.
@@ -212,7 +227,9 @@ export class JumpServerSession {
       // Whichever of the pair loses the race must not surface as an unhandled
       // rejection while the other one is still being awaited.
       const token = await tokenPromise;
-      if (!token.personalCredentialId && typeof client.markTokenReusable === 'function') {
+      const tokenReuseAllowed =
+        typeof client.canReuseConnectionToken !== 'function' || client.canReuseConnectionToken();
+      if (!token.personalCredentialId && tokenReuseAllowed && typeof client.markTokenReusable === 'function') {
         client.markTokenReusable(token.id)
           .then((isReusable) => {
             if (!this.disposed) {
@@ -326,6 +343,7 @@ export class JumpServerSession {
   dispose(): void {
     this.disposed = true;
     this.stopHeartbeat();
+    this.clearConnectFrameTimeout();
     this.markUnavailable('the session was closed locally');
     this.socket?.close();
     this.socket = undefined;
@@ -338,6 +356,7 @@ export class JumpServerSession {
     });
     socket.on('close', (code?: number, reason?: Buffer | string) => {
       this.stopHeartbeat();
+      this.clearConnectFrameTimeout();
       this.connected = false;
       const rawStatus = formatRawSocketCloseStatus(code, reason);
       const status = formatSocketCloseStatus(code, reason);
@@ -350,10 +369,47 @@ export class JumpServerSession {
     });
     socket.on('error', (error) => this.input.events.error(error));
     socket.on('pong', () => this.clearPongDeadline());
-    // The panel calls itself connected as soon as `connect()` resolves, which is
-    // here - so this is exactly the window in which a half-open socket can show
-    // "Connected" while the peer is gone.
+    // The socket is bound, but the terminal is not usable until KoKo's CONNECT
+    // frame arrives. The panel only declares readiness on the subsequent
+    // `connected` status event, so this timer is what turns a silent KoKo into
+    // an explicit handshake failure instead of a dead green terminal.
+    this.startConnectFrameTimeout();
     this.startHeartbeat();
+  }
+
+  private startConnectFrameTimeout(): void {
+    this.clearConnectFrameTimeout();
+    if (this.disposed) {
+      return;
+    }
+    this.connectFrameTimer = unrefTimer(setTimeout(() => this.failConnectFrameHandshake(), KOKO_CONNECT_FRAME_TIMEOUT_MS));
+  }
+
+  private clearConnectFrameTimeout(): void {
+    if (!this.connectFrameTimer) {
+      return;
+    }
+    clearTimeout(this.connectFrameTimer);
+    this.connectFrameTimer = undefined;
+  }
+
+  private failConnectFrameHandshake(): void {
+    this.connectFrameTimer = undefined;
+    if (this.disposed || this.connected || this.unavailableReason) {
+      return;
+    }
+    const status = t('Disconnected (no CONNECT from KoKo within {ms}ms)', { ms: KOKO_CONNECT_FRAME_TIMEOUT_MS });
+    log.warn(
+      `KoKo terminal for ${this.input.asset.name} did not send a CONNECT frame within ${KOKO_CONNECT_FRAME_TIMEOUT_MS}ms; dropping the session.`
+    );
+    this.stopHeartbeat();
+    this.markUnavailable(`KoKo did not send a CONNECT frame within ${KOKO_CONNECT_FRAME_TIMEOUT_MS}ms`);
+    this.connected = false;
+    this.disconnectReported = true;
+    const socket = this.socket;
+    this.socket = undefined;
+    socket?.terminate();
+    this.input.events.status(status, 'disconnected');
   }
 
   private requireUsableSocket(): KokoWebSocket {
@@ -444,6 +500,7 @@ export class JumpServerSession {
       return false;
     }
     if (payload.type === 'CONNECT') {
+      this.clearConnectFrameTimeout();
       const init = {
         id: payload.id || randomUUID(),
         type: 'TERMINAL_INIT',

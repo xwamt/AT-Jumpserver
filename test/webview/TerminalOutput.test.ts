@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { writeTerminalOutputMessage } from '../../webview/terminal/output';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { resetTerminalOutputDecoder, writeTerminalOutputMessage } from '../../webview/terminal/output';
 
 function recorder() {
   const writes: Array<string | Uint8Array> = [];
@@ -14,6 +14,9 @@ function recorder() {
 }
 
 describe('writeTerminalOutputMessage', () => {
+  beforeEach(() => {
+    resetTerminalOutputDecoder();
+  });
   it('decodes a base64 payload into the exact upstream bytes', () => {
     const { writes, terminal } = recorder();
     const bytes = Uint8Array.from([0x1b, 0x5b, 0x33, 0x31, 0x6d, 0x00, 0xff, 0xfe]);
@@ -60,5 +63,27 @@ describe('writeTerminalOutputMessage', () => {
 
     expect(writeTerminalOutputMessage({ type: 'status', payload: 'Connecting' }, terminal)).toBe(false);
     expect(writes).toHaveLength(0);
+  });
+
+  it('keeps a 3-byte UTF-8 character intact when it spans two base64 frames with highlighting on', () => {
+    const { writes, terminal } = recorder();
+    const encoded = Buffer.from('中', 'utf8');
+
+    // First frame ends after the first two bytes of the three-byte character.
+    writeTerminalOutputMessage(
+      { type: 'outputBase64', payload: encoded.subarray(0, 2).toString('base64') },
+      terminal,
+      { semanticHighlight: true }
+    );
+    // Second frame carries the final continuation byte.
+    writeTerminalOutputMessage(
+      { type: 'outputBase64', payload: encoded.subarray(2).toString('base64') },
+      terminal,
+      { semanticHighlight: true }
+    );
+
+    const merged = writes.map((write) => typeof write === 'string' ? write : Buffer.from(write).toString('utf8')).join('');
+    expect(merged).toBe('中');
+    expect(merged).not.toContain('\uFFFD');
   });
 });

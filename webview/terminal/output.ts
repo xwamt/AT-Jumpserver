@@ -40,12 +40,26 @@ function decodeBase64(payload: string): Uint8Array {
   return bytes;
 }
 
+/**
+ * UTF-8 characters do not respect the extension host's 64KB flush boundary.
+ * A stateless `TextDecoder` turns a character split across two frames into
+ * U+FFFD on both sides; keeping one streaming decoder per terminal preserves
+ * the trailing bytes until the next frame completes them.
+ */
+let terminalOutputDecoder = new TextDecoder('utf-8');
+
+export function resetTerminalOutputDecoder(): void {
+  terminalOutputDecoder = new TextDecoder('utf-8');
+}
+
 function highlightBytes(bytes: Uint8Array, enabled: boolean): string | undefined {
   if (!enabled) {
     return undefined;
   }
 
-  const text = new TextDecoder().decode(bytes);
-  const highlighted = semanticHighlightText(text);
-  return highlighted === text ? undefined : highlighted;
+  // Decoding is stateful, so the decoded text must be written even when no
+  // rule matches: falling back to the raw bytes would duplicate the bytes the
+  // decoder has already consumed from a split character.
+  const text = terminalOutputDecoder.decode(bytes, { stream: true });
+  return semanticHighlightText(text);
 }

@@ -1,7 +1,36 @@
+import { readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import * as esbuild from 'esbuild';
 import { copyHub } from './scripts/copy-hub.mjs';
 
 const watch = process.argv.includes('--watch');
+
+/**
+ * A previous watch session (or an older toolchain) can leave `.map` files in
+ * dist even though shipped builds disable sourcemaps. They are dead weight in
+ * the VSIX and stale maps point at line numbers that no longer exist, so a
+ * one-shot build removes them before writing fresh bundles.
+ */
+function removeStaleSourceMaps(directory) {
+  let entries;
+  try {
+    entries = readdirSync(directory, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      removeStaleSourceMaps(path);
+    } else if (entry.name.endsWith('.map')) {
+      rmSync(path, { force: true });
+    }
+  }
+}
+
+if (!watch) {
+  removeStaleSourceMaps('dist');
+}
 
 // Watch builds stay unminified and mapped so the debugger lands on real source.
 // Shipped builds are minified and emit no sourcemap at all: .vscodeignore keeps

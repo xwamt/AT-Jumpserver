@@ -89,6 +89,8 @@ describe('SftpEditSessionManager', () => {
 
     expect(view.confirmAutoSync).toHaveBeenCalledWith('/tmp/app.conf');
     expect(client.uploadFile).toHaveBeenCalledWith(session.localUri.fsPath, '/tmp/app.conf', 'terminal-1');
+    // Conflict detection must read through the directory cache.
+    expect(client.stat).toHaveBeenCalledWith('/tmp/app.conf', 'terminal-1', { bypassCache: true });
     await expect(readFile(session.localUri.fsPath, 'utf8')).resolves.toBe('hello');
   });
 
@@ -283,6 +285,98 @@ describe('SftpEditSessionManager', () => {
 
     expect(client.uploadFile).toHaveBeenCalledWith(session.localUri.fsPath, '/tmp/app.conf', 'terminal-1');
     await expect(readFile(session.localUri.fsPath)).rejects.toThrow();
+  });
+
+  it('asks before deleting a local copy whose sync failed', async () => {
+    const storagePath = join(process.cwd(), '.tmp-edit-close-failed');
+    cleanupPaths.push(storagePath);
+    const client = sftpClient();
+    // Open succeeds, then the first save sees a remote change the user
+    // cancels, which leaves the session in the failed state.
+    client.stat
+      .mockResolvedValueOnce({ size: 5, modifiedAt: 100 })
+      .mockResolvedValueOnce({ size: 9, modifiedAt: 200 });
+    const view = ui() as ReturnType<typeof ui> & {
+      confirmDiscardUnsynced?: ReturnType<typeof vi.fn>;
+    };
+    view.resolveConflict.mockResolvedValueOnce('cancel');
+    view.confirmDiscardUnsynced = vi.fn(async () => 'keep');
+    const manager = new SftpEditSessionManager({
+      storageUri: vscode.Uri.file(storagePath),
+      sftp: client,
+      ui: view,
+      debounceMs: 1
+    });
+    const session = await manager.openRemoteFile('/tmp/app.conf');
+
+    await manager.handleSavedDocument({ uri: session.localUri });
+    await manager.flushForTest(session.key);
+    expect(session.syncState).toBe('failed');
+
+    await manager.handleClosedDocument({ uri: session.localUri });
+
+    expect(view.confirmDiscardUnsynced).toHaveBeenCalledWith('/tmp/app.conf', session.localUri.fsPath);
+    // Keeping the local copy means the bytes must survive the close.
+    await expect(readFile(session.localUri.fsPath, 'utf8')).resolves.toBe('hello');
+  });
+
+  it('deletes the local copy on close when the user discards unsynced changes', async () => {
+    const storagePath = join(process.cwd(), '.tmp-edit-close-discard');
+    cleanupPaths.push(storagePath);
+    const client = sftpClient();
+    client.stat
+      .mockResolvedValueOnce({ size: 5, modifiedAt: 100 })
+      .mockResolvedValueOnce({ size: 9, modifiedAt: 200 });
+    const view = ui() as ReturnType<typeof ui> & {
+      confirmDiscardUnsynced?: ReturnType<typeof vi.fn>;
+    };
+    view.resolveConflict.mockResolvedValueOnce('cancel');
+    view.confirmDiscardUnsynced = vi.fn(async () => 'discard');
+    const manager = new SftpEditSessionManager({
+      storageUri: vscode.Uri.file(storagePath),
+      sftp: client,
+      ui: view,
+      debounceMs: 1
+    });
+    const session = await manager.openRemoteFile('/tmp/app.conf');
+
+    await manager.handleSavedDocument({ uri: session.localUri });
+    await manager.flushForTest(session.key);
+    await manager.handleClosedDocument({ uri: session.localUri });
+
+    await expect(readFile(session.localUri.fsPath)).rejects.toThrow();
+  });
+
+  it('keeps the local copy when the discard prompt is dismissed with Esc', async () => {
+    const statusBarItem = {
+      text: '',
+      tooltip: '',
+      show: vi.fn(),
+      hide: vi.fn(),
+      dispose: vi.fn()
+    } as unknown as vscode.StatusBarItem;
+    const editUi = createVscodeSftpEditUi(statusBarItem);
+    vi.mocked(vscode.window.showWarningMessage).mockResolvedValueOnce(undefined);
+
+    await expect(
+      editUi.confirmDiscardUnsynced!('/tmp/app.conf', '/tmp/cache/app.conf')
+    ).resolves.toBe('keep');
+  });
+
+  it('discards only when the user explicitly clicks Discard Local Changes', async () => {
+    const statusBarItem = {
+      text: '',
+      tooltip: '',
+      show: vi.fn(),
+      hide: vi.fn(),
+      dispose: vi.fn()
+    } as unknown as vscode.StatusBarItem;
+    const editUi = createVscodeSftpEditUi(statusBarItem);
+    vi.mocked(vscode.window.showWarningMessage).mockResolvedValueOnce('Discard Local Changes' as never);
+
+    await expect(
+      editUi.confirmDiscardUnsynced!('/tmp/app.conf', '/tmp/cache/app.conf')
+    ).resolves.toBe('discard');
   });
 
   it('cancels a pending idle hide timer when another upload status arrives before timeout', async () => {

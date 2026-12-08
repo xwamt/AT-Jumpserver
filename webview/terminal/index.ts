@@ -11,7 +11,7 @@ import {
   type TerminalClipboard
 } from './clipboard';
 import { createTerminalOptions } from './options';
-import { writeTerminalOutputMessage } from './output';
+import { resetTerminalOutputDecoder, writeTerminalOutputMessage } from './output';
 import { watchTerminalTheme } from './theme';
 
 type VsCodeApi = { postMessage(message: unknown): void };
@@ -110,6 +110,9 @@ window.addEventListener('message', (event: MessageEvent) => {
   const message = event.data as { type?: string; payload?: unknown; state?: unknown };
   writeTerminalOutputMessage(message, term, { semanticHighlight: container.dataset.semanticHighlight === 'true' });
   if (message.type === 'status' && typeof message.payload === 'string' && status) {
+    if (message.state === 'connecting' || message.state === 'disconnected') {
+      resetTerminalOutputDecoder();
+    }
     const text = status.querySelector<HTMLElement>('.terminal-status-text');
     if (text) {
       text.textContent = message.payload;

@@ -11,6 +11,7 @@ export interface JumpServerClientAcquireOptions {
   webSessionStore?: JumpServerWebSessionStore;
   bastionId?: string;
   kokoBearerHandshake?: boolean;
+  promptMfaCode?: (challenge: Record<string, unknown>) => Promise<string | undefined>;
 }
 
 /**
@@ -29,7 +30,8 @@ export class JumpServerClientPool {
       new JumpServerClient(settings, undefined, {
         webSessionStore: options?.webSessionStore,
         bastionId: options?.bastionId,
-        kokoBearerHandshake: options?.kokoBearerHandshake
+        kokoBearerHandshake: options?.kokoBearerHandshake,
+        promptMfaCode: options?.promptMfaCode
       })
   ) {}
 
@@ -105,6 +107,11 @@ function clientCacheIdentity(
     settings.username,
     settings.password,
     settings.verifyTls ? '1' : '0',
+    settings.authMode ?? 'password',
+    settings.accessKeyId ?? '',
+    // The secret participates only as a cache discriminator; it never leaves
+    // SecretStorage except as this in-memory settings object.
+    settings.accessKeySecret ?? '',
     options?.kokoBearerHandshake ? '1' : '0'
   ].join('\0');
 }

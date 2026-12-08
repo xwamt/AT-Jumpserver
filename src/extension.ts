@@ -29,8 +29,14 @@ import { errorMessage } from './utils/redaction';
 import { resolveTerminalSettings, TerminalPanel } from './webview/TerminalPanel';
 import { t } from './i18n/t';
 
-let extensionCleanup: { dispose(): void } | undefined;
+let extensionCleanup: { dispose(): Promise<void> } | undefined;
 let clientPool: JumpServerClientPool | undefined;
+
+/**
+ * A hung bridge unpublish must not keep the IDE process alive after the user
+ * quits; two seconds is enough for a healthy `unpublish()` to reach disk.
+ */
+export const DEACTIVATE_DISPOSE_TIMEOUT_MS = 2_000;
 
 /**
  * Arrow-keying through the asset tree fires a selection change per row; only
@@ -74,7 +80,12 @@ export function activate(context: vscode.ExtensionContext): void {
 
   clientPool?.dropAll();
   clientPool = new JumpServerClientPool();
-  const configManager = new JumpServerConfigManager(context.globalState, context.secrets);
+  const configManager = new JumpServerConfigManager(context.globalState, context.secrets, {
+    // Per-bastion asset caches live beside the extension's global storage so a
+    // refresh of one bastion never rewrites every other bastion's rows. Older
+    // hosts without globalStorageUri keep the globalState implementation.
+    storageUri: context.globalStorageUri
+  });
   TerminalPanel.setAccountPreferenceStore(configManager);
   const terminalContext = new TerminalContextRegistry();
   const treeProvider = new JumpServerTreeProvider(configManager);
@@ -82,7 +93,32 @@ export function activate(context: vscode.ExtensionContext): void {
     createSession: async (asset, connectionKey) => new JumpServerSftpSession({
       asset,
       client: await createClient(configManager, asset.bastionId, context.secrets),
-      getReusableTokenId: () => TerminalPanel.getReusableToken(connectionKey, asset)
+      getReusableTokenId: () => TerminalPanel.getReusableToken(connectionKey, asset),
+      // SFTP is a lazy second connection under the terminal that opened it.
+      // Mirror that terminal's account choice; fall back to the persisted
+      // preference when the terminal is gone or never picked explicitly.
+      resolvePreferredAccountKey: () =>
+        TerminalPanel.getSelectedAccountKey(connectionKey, asset) ??
+        configManager.getPreferredAccountKey(asset.bastionId, asset.id),
+      resolveInputAccount: async (targetAsset) => {
+        const sessionCredential = TerminalPanel.getEphemeralInputCredential(connectionKey, targetAsset);
+        if (sessionCredential) {
+          return sessionCredential;
+        }
+        const username = await vscode.window.showInputBox({
+          prompt: t('Enter username for @INPUT account on {name}', { name: targetAsset.name }),
+          ignoreFocusOut: true
+        });
+        if (!username) {
+          return undefined;
+        }
+        const password = await vscode.window.showInputBox({
+          prompt: t('Enter password for {username} on {name}', { username, name: targetAsset.name }),
+          password: true,
+          ignoreFocusOut: true
+        });
+        return { username, password };
+      }
     }),
     reporter: new VscodeTransferReporter()
   });
@@ -192,7 +228,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   const cleanup = {
-    dispose(): void {
+    async dispose(): Promise<void> {
       if (disposed) {
         return;
       }
@@ -203,13 +239,19 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       sftpManager.dispose();
       sftpEditManager.dispose();
-      void mcpRuntimeHandle?.dispose();
+      const handle = mcpRuntimeHandle;
       mcpRuntimeHandle = undefined;
+      // Start the bridge unpublish before the (synchronous) terminal teardown
+      // so its async file removal overlaps the rest of the cleanup.
+      const disposePromise = handle?.dispose();
       TerminalPanel.disconnectAll();
       clientPool?.dropAll();
       if (extensionCleanup === cleanup) {
         extensionCleanup = undefined;
         clientPool = undefined;
+      }
+      if (disposePromise) {
+        await withDisposeTimeout(disposePromise, DEACTIVATE_DISPOSE_TIMEOUT_MS);
       }
     }
   };
@@ -305,9 +347,28 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 }
 
-export function deactivate(): void {
-  extensionCleanup?.dispose();
+export function deactivate(): Promise<void> | undefined {
   TerminalPanel.disconnectAll();
+  return extensionCleanup?.dispose();
+}
+
+async function withDisposeTimeout(dispose: Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      dispose.catch((error) => {
+        log.warn(`MCP runtime dispose failed during deactivate: ${errorMessage(error)}`);
+      }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      })
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 async function prefetchAssetDetail(
@@ -350,7 +411,14 @@ async function createClient(
   secrets?: vscode.SecretStorage
 ): Promise<JumpServerClient> {
   const bastion = await configManager.requireBastion(bastionId);
-  const password = await configManager.requirePassword(bastionId);
+  const authMode = bastion.authMode === 'accessKey' ? 'accessKey' : 'password';
+  const password = authMode === 'accessKey' ? '' : await configManager.requirePassword(bastionId);
+  const accessKeySecret = authMode === 'accessKey'
+    ? await configManager.getAccessKeySecret(bastionId)
+    : undefined;
+  if (authMode === 'accessKey' && (!bastion.accessKeyId || !accessKeySecret)) {
+    throw new Error(t('Access Key credentials are incomplete for {name}.', { name: bastion.name }));
+  }
   // Terminal and SFTP both come through here; a shared pool is what lets them
   // skip a second REST + KoKo login on the same bastion.
   const pool = clientPool ?? new JumpServerClientPool();
@@ -365,12 +433,23 @@ async function createClient(
       orgId: bastion.orgId,
       username: bastion.username,
       password,
-      verifyTls: bastion.verifyTls
+      verifyTls: bastion.verifyTls,
+      authMode,
+      accessKeyId: bastion.accessKeyId || undefined,
+      accessKeySecret
     },
     {
       ...(secrets ? { webSessionStore: createWebSessionSecretStore(secrets, bastionId) } : {}),
       bastionId,
-      kokoBearerHandshake
+      kokoBearerHandshake,
+      promptMfaCode: async () => {
+        const code = await vscode.window.showInputBox({
+          prompt: t('Enter the MFA verification code for {name}', { name: bastion.name }),
+          password: true,
+          ignoreFocusOut: true
+        });
+        return code || undefined;
+      }
     }
   );
 }

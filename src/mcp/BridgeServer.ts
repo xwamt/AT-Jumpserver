@@ -13,6 +13,7 @@ import {
   createBridgeToken,
   FsBridgePublisher,
   timingSafeEqualToken,
+  type BridgeTargetSummary,
   type HostApp
 } from '@at-series/mcp-hub';
 import type { JumpServerAgentToolService } from '../agent/JumpServerAgentToolService';
@@ -247,6 +248,10 @@ export class BridgeServer {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 
+  async refreshCapabilities(): Promise<void> {
+    await this.tickHeartbeat();
+  }
+
   private async tickHeartbeat(): Promise<void> {
     const publisher = this.publisher;
     if (!publisher) {
@@ -384,11 +389,32 @@ export function createBridgeRequestHandler(dependencies: BridgeHandlerDependenci
   };
 }
 
+async function buildHealthTargets(service: JumpServerAgentToolService): Promise<BridgeTargetSummary[]> {
+  try {
+    const context = await service.getTerminalContext();
+    const connected = Array.isArray(context?.connectedTerminals) ? context.connectedTerminals : [];
+    const activeId = context?.activeTerminal?.terminalId;
+    return connected
+      .filter((t) => typeof t?.terminalId === 'string' && t.terminalId.length > 0)
+      .map((t) => ({
+        id: t.terminalId,
+        name: t.assetName || t.terminalId,
+        kind: (t.connectionKind || 'ssh').toLowerCase(),
+        state: 'connected' as const,
+        ...(t.address ? { endpoint: t.address } : {}),
+        ...(activeId && t.terminalId === activeId ? { active: true } : {}),
+        ...(t.assetId ? { meta: { assetId: t.assetId } } : {})
+      }));
+  } catch {
+    return [];
+  }
+}
+
 async function buildHealthResponse(
   dependencies: BridgeHandlerDependencies,
   pluginDisplayName: string
 ) {
-  const connectedTargets = await readConnectedTargets(dependencies.service);
+  const targets = await buildHealthTargets(dependencies.service);
 
   return {
     ok: true,
@@ -400,8 +426,9 @@ async function buildHealthResponse(
     hostApp: dependencies.hostApp,
     pid: process.pid,
     updatedAt: Date.now(),
-    connectedTargets,
-    toolCount: AT_JUMPSERVER_TOOL_CATALOG.length
+    connectedTargets: targets.length,
+    toolCount: AT_JUMPSERVER_TOOL_CATALOG.length,
+    targets
   };
 }
 

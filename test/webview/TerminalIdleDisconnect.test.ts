@@ -9,7 +9,7 @@ const connect = vi.fn<() => Promise<void>>();
 const disposeSession = vi.fn<() => void>();
 const write = vi.fn<(data: string) => void>();
 const resize = vi.fn<(rows: number, cols: number) => void>();
-const sessionEvents: Array<{ output(data: Buffer): void; status(message: string): void }> = [];
+const sessionEvents: Array<{ output(data: Buffer): void; status(message: string, state?: string): void }> = [];
 
 vi.mock('../../src/jumpserver/JumpServerSession', () => ({
   JumpServerSession: vi.fn().mockImplementation((input) => {
@@ -79,6 +79,7 @@ async function openPanel(minutes: number) {
 
   TerminalPanel.open(extensionContext(), asset(), {} as never, registry);
   await vi.advanceTimersByTimeAsync(0);
+  sessionEvents.at(-1)!.status('Connected', 'connected');
   const terminalId = registry.getActive()!.terminalId;
   expect(registry.getContext(terminalId)?.connected).toBe(true);
 

@@ -5,6 +5,7 @@ import { JumpServerClient } from '../jumpserver/JumpServerClient';
 import { connectionKindLabel, getAssetConnectionKind, type JumpServerConnectionKind } from '../jumpserver/connectionTypes';
 import { JumpServerSession } from '../jumpserver/JumpServerSession';
 import type { JumpServerAccountRef, TerminalConnectionState } from '../jumpserver/types';
+import { accountRefKey } from '../jumpserver/types';
 import type { TerminalContextRegistry } from '../terminal/TerminalContext';
 import { formatError } from '../utils/errors';
 import { showTimedNotification } from '../utils/notifications';
@@ -123,9 +124,7 @@ export interface AccountPreferenceStore {
   setPreferredAccountKey(bastionId: string, assetId: string, accountKey: string | undefined): Promise<void>;
 }
 
-export function accountRefKey(account: JumpServerAccountRef): string {
-  return account.kind === 'alias' ? `alias:${account.alias}` : `managed:${account.id}`;
-}
+export { accountRefKey } from '../jumpserver/types';
 
 export class TerminalPanel {
   private static active: TerminalPanel | undefined;
@@ -145,6 +144,17 @@ export class TerminalPanel {
   private lastActivityAt = Date.now();
   private lastSize: { rows: number; cols: number } | undefined;
   private forceNextAccountPick: boolean;
+  /**
+   * The account this panel actually connected with. SFTP sessions are created
+   * lazily per terminal, so this is the only bridge that lets them reuse the
+   * terminal's account instead of falling back to JumpServer's default.
+   */
+  private selectedAccountKey: string | undefined;
+  /**
+   * `@INPUT` credentials entered by the user for this panel. Memory only: they
+   * are never persisted, logged, or written to the webview.
+   */
+  private ephemeralInputCredential: { username: string; password?: string } | undefined;
 
   private constructor(
     private readonly panel: vscode.WebviewPanel,
@@ -237,6 +247,53 @@ export class TerminalPanel {
     return this.terminalId;
   }
 
+  /**
+   * Account key selected for the terminal identified by `connectionKey` (the
+   * terminal id SFTP sessions are created under) or matching `asset`.
+   */
+  static getSelectedAccountKey(connectionKey?: string, asset?: { id: string; bastionId?: string }): string | undefined {
+    return TerminalPanel.findPanelForConnection(connectionKey, asset)?.selectedAccountKey;
+  }
+
+  /**
+   * In-memory `@INPUT` credentials captured by the terminal for this
+   * connection. Never persisted anywhere.
+   */
+  static getEphemeralInputCredential(
+    connectionKey?: string,
+    asset?: { id: string; bastionId?: string }
+  ): { username: string; password?: string } | undefined {
+    return TerminalPanel.findPanelForConnection(connectionKey, asset)?.ephemeralInputCredential;
+  }
+
+  private static findPanelForConnection(
+    connectionKey?: string,
+    asset?: { id: string; bastionId?: string }
+  ): TerminalPanel | undefined {
+    if (connectionKey) {
+      for (const panel of TerminalPanel.panels) {
+        if (panel.terminalId === connectionKey) {
+          return panel;
+        }
+      }
+    }
+    if (asset) {
+      for (const panel of TerminalPanel.panels) {
+        if (panel.asset.id === asset.id && panel.asset.bastionId === asset.bastionId) {
+          return panel;
+        }
+      }
+    }
+    if (connectionKey) {
+      for (const panel of TerminalPanel.panels) {
+        if (panel.asset.id === connectionKey) {
+          return panel;
+        }
+      }
+    }
+    return undefined;
+  }
+
   static disconnectAll(): void {
     for (const terminal of Array.from(TerminalPanel.panels)) {
       terminal.disconnect();
@@ -269,13 +326,9 @@ export class TerminalPanel {
     const generation = this.connectionGeneration;
     try {
       await this.session.connect();
-      if (generation !== this.connectionGeneration) {
-        return;
-      }
-      this.connected = true;
-      this.terminalContext?.markConnected(this.terminalId);
-      this.markActivity();
-      this.armIdleDisconnect();
+      // Readiness is not "the WebSocket handshake resolved": it is "KoKo sent
+      // CONNECT". `handleSessionStatus` promotes the panel only on the
+      // `connected` status JumpServerSession emits after TERMINAL_INIT.
     } catch (error) {
       if (generation !== this.connectionGeneration) {
         return;
@@ -296,13 +349,8 @@ export class TerminalPanel {
       this.session.dispose();
       this.session = this.createSession(generation);
       await this.session.connect();
-      if (generation !== this.connectionGeneration) {
-        return;
-      }
-      this.connected = true;
-      this.terminalContext?.markConnected(this.terminalId);
-      this.markActivity();
-      this.armIdleDisconnect();
+      // See connect(): the `connected` status raised from the KoKo CONNECT
+      // handler is the only thing that may mark this panel ready.
     } catch (error) {
       if (generation !== this.connectionGeneration) {
         return;
@@ -318,6 +366,8 @@ export class TerminalPanel {
   disconnect(reason?: string): void {
     this.connectionGeneration++;
     this.currentTokenId = undefined;
+    this.selectedAccountKey = undefined;
+    this.ephemeralInputCredential = undefined;
     this.clearIdleDisconnect();
     this.session.dispose();
     this.connected = false;
@@ -342,10 +392,7 @@ export class TerminalPanel {
         // A session that has lost its peer rejects writes rather than dropping
         // them. Typing into one is a status line, not an exception thrown back
         // into VS Code's message dispatcher.
-        const messageText = formatError(error);
-        const state: TerminalConnectionState =
-          !this.connected || /unavailable/i.test(messageText) ? 'disconnected' : 'connected';
-        this.postStatus(messageText, state);
+        this.reportSessionError(error);
       }
     });
 
@@ -371,6 +418,8 @@ export class TerminalPanel {
       this.clearIdleDisconnect();
       this.connectionGeneration++;
       this.currentTokenId = undefined;
+      this.selectedAccountKey = undefined;
+      this.ephemeralInputCredential = undefined;
       this.session.dispose();
       this.connected = false;
       this.terminalContext?.clearIfActive(this.terminalId);
@@ -402,6 +451,7 @@ export class TerminalPanel {
         if (!forcePick && rememberedKey) {
           const remembered = accounts.find((candidate) => accountRefKey(candidate) === rememberedKey);
           if (remembered) {
+            this.selectedAccountKey = rememberedKey;
             return remembered;
           }
         }
@@ -435,6 +485,7 @@ export class TerminalPanel {
         if (!picked) {
           return undefined;
         }
+        this.selectedAccountKey = accountRefKey(picked.account);
         if (bastionId && TerminalPanel.accountPreferenceStore) {
           await TerminalPanel.accountPreferenceStore.setPreferredAccountKey(
             bastionId,
@@ -457,7 +508,8 @@ export class TerminalPanel {
           password: true,
           ignoreFocusOut: true
         });
-        return { username, password };
+        this.ephemeralInputCredential = { username, password };
+        return this.ephemeralInputCredential;
       },
       events: {
         output: (data) => {
@@ -468,7 +520,7 @@ export class TerminalPanel {
           this.queueOutput(data);
         },
         status: (message, state) => this.handleSessionStatus(message, generation, state),
-        error: (error) => this.postStatus(formatError(error), this.connected ? 'connected' : 'disconnected')
+        error: (error) => this.reportSessionError(error)
       }
     });
     if (this.lastSize) {
@@ -543,12 +595,39 @@ export class TerminalPanel {
     this.idleDisconnectTimer = undefined;
   }
 
+  /**
+   * A write/transport error while the session is still connected is a warning,
+   * not a disconnect: posting `state: 'connected'` with an error payload left
+   * the status bar green and contradictory, while flipping it to disconnected
+   * lied about a socket that was still alive. Surface it in the terminal and
+   * a timed toast, and let the real `close` event own the disconnect.
+   */
+  private reportSessionError(error: unknown): void {
+    const messageText = formatError(error);
+    if (this.connected && !/unavailable/i.test(messageText)) {
+      const notice = formatTerminalNotice(messageText);
+      this.terminalContext?.appendOutput(this.terminalId, notice);
+      this.postWebviewMessage({ type: 'output', payload: notice });
+      void showTimedNotification(messageText, 'warning');
+      return;
+    }
+    this.postStatus(messageText, 'disconnected');
+  }
+
   private handleSessionStatus(
     message: string,
     generation: number,
     explicitState?: TerminalConnectionState
   ): void {
     const state = explicitState ?? inferTerminalState(message);
+    if (state === 'connected' && generation === this.connectionGeneration) {
+      // KoKo's CONNECT has been answered with TERMINAL_INIT by now; this is
+      // the earliest moment at which a write cannot fall into the void.
+      this.connected = true;
+      this.terminalContext?.markConnected(this.terminalId);
+      this.markActivity();
+      this.armIdleDisconnect();
+    }
     if (state === 'disconnected' && generation === this.connectionGeneration) {
       this.currentTokenId = undefined;
       this.connected = false;

@@ -19,9 +19,31 @@ function readFormPayload() {
     orgId: String(data.get('orgId') || ''),
     username: String(data.get('username') || ''),
     password: String(data.get('password') || ''),
-    verifyTls: data.get('verifyTls') === 'on'
+    verifyTls: data.get('verifyTls') === 'on',
+    authMode: String(data.get('authMode') || 'password') === 'accessKey' ? 'accessKey' : 'password',
+    accessKeyId: String(data.get('accessKeyId') || ''),
+    accessKeySecret: String(data.get('accessKeySecret') || '')
   };
 }
+
+function syncAuthFields(): void {
+  const mode = (document.getElementById('authMode') as HTMLSelectElement | null)?.value === 'accessKey'
+    ? 'accessKey'
+    : 'password';
+  document.querySelectorAll<HTMLElement>('[data-auth-field]').forEach((field) => {
+    field.hidden = field.dataset.authField !== mode;
+    // A hidden `required` password field is still validated by Chromium and
+    // cannot be focused, so switching to Access Key made Save impossible.
+    field.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+      'input, select, textarea'
+    ).forEach((input) => {
+      input.disabled = field.hidden;
+    });
+  });
+}
+
+document.getElementById('authMode')?.addEventListener('change', syncAuthFields);
+syncAuthFields();
 
 function setBusy(busy: boolean, testing = false): void {
   if (saveBtn) {

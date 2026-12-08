@@ -20,6 +20,7 @@ const resize = vi.fn<(rows: number, cols: number) => void>();
 const sessionEvents: Array<{
   output(data: Buffer): void;
   status(message: string, state?: 'connecting' | 'connected' | 'disconnected'): void;
+  error?(error: unknown): void;
 }> = [];
 const sessionInputs: unknown[] = [];
 
@@ -148,6 +149,8 @@ beforeEach(() => {
   resize.mockClear();
   sessionEvents.length = 0;
   sessionInputs.length = 0;
+  vi.mocked(vscode.window.showInputBox).mockReset();
+  vi.mocked(vscode.window.showQuickPick).mockReset();
   vi.spyOn(vscode.window, 'createWebviewPanel').mockReturnValue(createPanel().panel);
 });
 
@@ -297,9 +300,74 @@ describe('TerminalPanel rendering helpers', () => {
     expect(registry.getActive()?.asset.id).toBe('terminal-asset');
     expect(registry.getActive()?.connected).toBe(false);
     await flushPromises();
+    // `connect()` resolving is only the WebSocket upgrade: readiness is gated
+    // on the `connected` status emitted after KoKo's CONNECT frame.
+    expect(registry.getActive()?.connected).toBe(false);
+    sessionEvents.at(-1)!.status('Connected', 'connected');
     expect(registry.getActive()?.connected).toBe(true);
   });
 
+  it('does not report a terminal ready until KoKo CONNECT has been handled', async () => {
+    const registry = new TerminalContextRegistry();
+    const panelHost = createPanel();
+    vi.mocked(vscode.window.createWebviewPanel).mockReturnValueOnce(panelHost.panel);
+
+    TerminalPanel.open(extensionContext(), asset(), jumpServerClient(), registry);
+    await flushPromises();
+
+    // The socket is open and connect() has resolved, but writes would still be
+    // dropped by a KoKo that has not initialized the PTY.
+    expect(registry.getActive()?.connected).toBe(false);
+
+    sessionEvents.at(-1)!.status('Connected', 'connected');
+    expect(registry.getActive()?.connected).toBe(true);
+  });
+
+  it('ignores a connected status from a previous connection generation', async () => {
+    const registry = new TerminalContextRegistry();
+    const panelHost = createPanel();
+    vi.mocked(vscode.window.createWebviewPanel).mockReturnValueOnce(panelHost.panel);
+
+    const panel = TerminalPanel.open(extensionContext(), asset(), jumpServerClient(), registry);
+    await flushPromises();
+    const staleEvents = sessionEvents.at(-1)!;
+    panel.disconnect();
+
+    staleEvents.status('Connected', 'connected');
+    expect(registry.getContext(panel.getTerminalId())?.connected).toBe(false);
+  });
+
+
+  it('exposes the selected account and in-memory @INPUT credentials to lazy SFTP sessions', async () => {
+    const host = createPanel();
+    vi.mocked(vscode.window.createWebviewPanel).mockReturnValueOnce(host.panel);
+    const assetItem = asset('pref-asset');
+    const panel = TerminalPanel.open(extensionContext(), assetItem, jumpServerClient());
+    await flushPromises();
+
+    const input = sessionInputs.at(-1) as any;
+    const selected = { kind: 'managed', id: 'account-2', username: 'deploy', hasSecret: true };
+    vi.mocked(vscode.window.showQuickPick).mockResolvedValueOnce({ label: 'deploy', account: selected } as never);
+
+    await expect(input.selectAccount([
+      { kind: 'managed', id: 'account-1', username: 'root', hasSecret: true },
+      selected
+    ], assetItem)).resolves.toBe(selected);
+    expect(TerminalPanel.getSelectedAccountKey(panel.getTerminalId(), assetItem)).toBe('managed:account-2');
+
+    vi.mocked(vscode.window.showInputBox)
+      .mockResolvedValueOnce('alice')
+      .mockResolvedValueOnce('p@ss');
+    await expect(input.resolveInputAccount(assetItem)).resolves.toEqual({ username: 'alice', password: 'p@ss' });
+    expect(TerminalPanel.getEphemeralInputCredential(panel.getTerminalId(), assetItem)).toEqual({
+      username: 'alice',
+      password: 'p@ss'
+    });
+
+    panel.disconnect();
+    expect(TerminalPanel.getSelectedAccountKey(panel.getTerminalId(), assetItem)).toBeUndefined();
+    expect(TerminalPanel.getEphemeralInputCredential(panel.getTerminalId(), assetItem)).toBeUndefined();
+  });
 
   it('uses a MySQL title and passes mysql connection kind into the session', async () => {
     const panelHost = createPanel();
@@ -459,6 +527,27 @@ describe('TerminalPanel rendering helpers', () => {
     });
   });
 
+  it('reports a non-fatal transport error as a terminal notice without breaking the connected status', async () => {
+    const registry = new TerminalContextRegistry();
+    const panelHost = createPanel();
+    vi.mocked(vscode.window.createWebviewPanel).mockReturnValueOnce(panelHost.panel);
+    TerminalPanel.open(extensionContext(), asset(), jumpServerClient(), registry);
+    await flushPromises();
+    sessionEvents.at(-1)!.status('Connected', 'connected');
+    vi.mocked(panelHost.panel.webview.postMessage).mockClear();
+
+    sessionEvents.at(-1)!.error?.(new Error('terminal write failed'));
+
+    expect(panelHost.panel.webview.postMessage).toHaveBeenCalledWith({
+      type: 'output',
+      payload: formatTerminalNotice('terminal write failed')
+    });
+    expect(panelHost.panel.webview.postMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'status', state: 'connected' })
+    );
+    expect(registry.getActive()?.connected).toBe(true);
+  });
+
   it('disconnects all terminal sessions when the extension deactivates', async () => {
     TerminalPanel.open(extensionContext(), asset('first'), jumpServerClient());
     TerminalPanel.open(extensionContext(), asset('second'), jumpServerClient());
@@ -500,6 +589,8 @@ describe('TerminalPanel rendering helpers', () => {
 
     const assetItem = asset('tok-asset');
     const panel = TerminalPanel.open(extensionContext(), assetItem, jumpServerClient());
+    await flushPromises();
+    sessionEvents.at(-1)!.status('Connected', 'connected');
 
     const lastInput = sessionInputs[sessionInputs.length - 1] as any;
     expect(lastInput.onTokenReady).toBeDefined();

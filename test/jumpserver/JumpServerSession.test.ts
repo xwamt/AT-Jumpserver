@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { JumpServerSession } from '../../src/jumpserver/JumpServerSession';
+import { JumpServerSession, KOKO_CONNECT_FRAME_TIMEOUT_MS } from '../../src/jumpserver/JumpServerSession';
 import { setLogSink } from '../../src/utils/logger';
 
 class FakeSocket extends EventEmitter {
@@ -371,6 +371,60 @@ describe('JumpServerSession', () => {
     socket.emit('close', 1000, Buffer.alloc(0));
 
     expect(events.status).toHaveBeenCalledWith('Disconnected (code 1000)', 'disconnected');
+  });
+
+  it('drops a KoKo socket that never sends CONNECT within the handshake budget', async () => {
+    vi.useFakeTimers();
+    try {
+      const session = new JumpServerSession({
+        asset: { id: 'asset-1', name: 'web-1' },
+        connectionKind: 'ssh',
+        client: client(socket),
+        events
+      });
+
+      await session.connect();
+
+      // The WebSocket upgrade alone is not a terminal: no CONNECT means no
+      // TERMINAL_INIT and every write would be discarded by KoKo.
+      expect(session.isConnected()).toBe(false);
+      expect(events.status).not.toHaveBeenCalledWith('Connected', 'connected');
+
+      vi.advanceTimersByTime(KOKO_CONNECT_FRAME_TIMEOUT_MS);
+
+      expect(socket.terminated).toBe(true);
+      expect(session.isConnected()).toBe(false);
+      expect(events.status).toHaveBeenCalledWith(
+        `Disconnected (no CONNECT from KoKo within ${KOKO_CONNECT_FRAME_TIMEOUT_MS}ms)`,
+        'disconnected'
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels the CONNECT deadline once KoKo sends CONNECT', async () => {
+    vi.useFakeTimers();
+    try {
+      const session = new JumpServerSession({
+        asset: { id: 'asset-1', name: 'web-1' },
+        connectionKind: 'ssh',
+        client: client(socket),
+        events
+      });
+
+      await session.connect();
+      socket.emit('message', JSON.stringify({ id: 'connect-1', type: 'CONNECT', data: '{}' }));
+      expect(events.status).toHaveBeenCalledWith('Connected', 'connected');
+      expect(session.isConnected()).toBe(true);
+
+      vi.advanceTimersByTime(KOKO_CONNECT_FRAME_TIMEOUT_MS);
+
+      expect(socket.terminated).toBe(false);
+      expect(session.isConnected()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
 

@@ -36,4 +36,12 @@ export interface SftpListDirectoryOptions {
   bypassCache?: boolean;
 }
 
+export interface SftpStatOptions {
+  /**
+   * Conflict detection must see the server's current state even when the
+   * parent directory was listed within the last cache TTL.
+   */
+  bypassCache?: boolean;
+}
+
 export type SftpUploadProgress = (transferredBytes: number, totalBytes: number) => void;

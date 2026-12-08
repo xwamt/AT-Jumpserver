@@ -4,6 +4,21 @@
 
 ---
 
+## [v0.2.3] - 2026-12-08
+
+**项目优化计划 v2 落地 + MCP Hub `@at-series/mcp-hub@^0.4.0` 升级：跨插件活动目标发现、连接稳定性、JumpServer 5.0 鉴权与工程卫生全面提升。**
+
+### 核心改进
+- **MCP Hub `^0.4.0` 与跨插件目标摘要 (`GET /health.targets`)**：升级 `@at-series/mcp-hub` 至 `^0.4.0`，在 `BridgeServer` 中基于内存终端会话实时上报轻量级 `targets` 摘要并在焦点/连接状态变更时主动刷新，支持 Agent 通过 `at_list_targets` 直接发现已连接的 SSH / MySQL CLI / Redis CLI 终端会话（全程无远端网络 I/O，不落盘，严格遵守 `allowBackgroundAccess` 授权门禁）；同时同步继承 `0.4.0` 的目标感知工具路由、`at_search_tools` 多词匹配、僵尸注册文件清理与目录权限 `0700` 加固。
+- **终端连接就绪门控**：只有收到 KoKo `CONNECT` 并完成 `TERMINAL_INIT` 后才标记 `connected`；新增握手超时保护，避免半开连接吞掉首条命令。
+- **SFTP 账号与数据安全**：SFTP 懒加载继承终端选中账号与 `@INPUT` 内存凭据；预览缓存按连接隔离；远程编辑冲突检测穿透 1.5s 列表缓存，关闭未同步编辑器增加防丢改确认。
+- **JumpServer 5.0 与企业鉴权**：`connect-ticket` / `client/versions` 支持 401 Bearer 自动续签；新增 Access Key HTTP Signature（`Authorization: Signature ...`）与 MFA OTP 输入兜底，密码模式默认兼容；补充 K8s / Telnet Web CLI 资产入口。
+- **缓存与凭据生命周期**：清理删除堡垒机后的孤儿 Web Session Cookie，5.0 Cookie-less 握手后清理旧 Cookie；资产详情缓存增加 5 分钟 TTL；不支持的连接令牌复用不再重复发送无效 PATCH。
+- **性能与前端**：SFTP 有界读取达到 `maxBytes` 后跳过 Base64 解码，目录缓存改为 128 条 LRU；多堡垒机资产/节点缓存拆分至 `globalStorageUri` 并支持单堡垒机局部刷新；修复 Webview 语义高亮跨 UTF-8 分片乱码与连接状态灯矛盾。
+- **MCP 与工程**：加固 Shell here-doc/续行、MySQL `\G`/表格边框、Redis 引号 ECHO 标记；`deactivate()` 异步等待 Bridge 注销；`JumpServerClient.ts` 拆分至 650 行以内；补齐 i18n、构建 `.map` 清理与 CI 门禁。
+
+---
+
 ## [v0.2.2] - 2026-11-20
 
 **JumpServer 5.0 协议与账号体系全面对齐、稳定性深度加固及界面交互与性能升级！🚀**

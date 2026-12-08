@@ -2,7 +2,7 @@
   "name": "at-jumpserver-terminal",
   "displayName": "%atJumpServer.displayName%",
   "description": "%atJumpServer.description%",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "publisher": "local",
   "icon": "media/at-terminal-icon.png",
   "l10n": "./l10n",
@@ -224,12 +224,12 @@
         },
         {
           "command": "jumpserverManager.connectWithAccount",
-          "when": "view == jumpserverManager.assets && (viewItem == jumpserverAsset || viewItem == jumpserverMysqlAsset || viewItem == jumpserverRedisAsset)",
+          "when": "view == jumpserverManager.assets && (viewItem == jumpserverAsset || viewItem == jumpserverMysqlAsset || viewItem == jumpserverRedisAsset || viewItem == jumpserverK8sAsset || viewItem == jumpserverTelnetAsset)",
           "group": "1_connect@1"
         },
         {
           "command": "jumpserverManager.copyHostIp",
-          "when": "view == jumpserverManager.assets && (viewItem == jumpserverAsset || viewItem == jumpserverMysqlAsset || viewItem == jumpserverRedisAsset || viewItem == jumpserverUnsupportedAsset)",
+          "when": "view == jumpserverManager.assets && (viewItem == jumpserverAsset || viewItem == jumpserverMysqlAsset || viewItem == jumpserverRedisAsset || viewItem == jumpserverK8sAsset || viewItem == jumpserverTelnetAsset || viewItem == jumpserverUnsupportedAsset)",
           "group": "3_copy@1"
         },
         {
@@ -386,7 +386,7 @@
   },
   "dependencies": {
     "@at-series/command-policy": "0.1.1",
-    "@at-series/mcp-hub": "^0.3.4",
+    "@at-series/mcp-hub": "^0.4.0",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-web-links": "^0.11.0",
     "@xterm/xterm": "^5.5.0",

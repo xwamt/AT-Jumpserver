@@ -1,9 +1,16 @@
+export type JumpServerAuthMode = 'password' | 'accessKey';
+
 export interface JumpServerSettingsWithPassword {
   baseUrl: string;
   orgId: string;
   username: string;
   password: string;
   verifyTls: boolean;
+  /** Defaults to `password`; `accessKey` signs REST calls with the secret below. */
+  authMode?: JumpServerAuthMode;
+  accessKeyId?: string;
+  /** Access Key Secret. Only ever sourced from SecretStorage, never persisted here. */
+  accessKeySecret?: string;
 }
 
 export interface JumpServerEndpoint {
@@ -39,6 +46,14 @@ export type JumpServerAccountRef =
   | JumpServerManagedAccountRef
   | JumpServerAliasAccountRef
   | { id: string; alias?: string; username: string; hasSecret?: boolean; kind?: 'managed' };
+
+/**
+ * Stable identity for an account across the terminal and every lazily created
+ * SFTP session. Kept free of `vscode` so protocol modules can share it.
+ */
+export function accountRefKey(account: JumpServerAccountRef): string {
+  return account.kind === 'alias' ? `alias:${account.alias}` : `managed:${account.id}`;
+}
 
 export type TerminalConnectionState = 'connecting' | 'connected' | 'disconnected';
 

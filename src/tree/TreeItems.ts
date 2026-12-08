@@ -28,7 +28,10 @@ export class AssetTreeItem extends vscode.TreeItem {
     this.contextValue = contextValueForKind(openKind);
     this.iconPath = iconForAssetKind(openKind);
     this.description = decorateDescription(assetDescription(asset, connKind), trust);
-    this.tooltip = `${asset.name}${asset.address ? ` (${asset.address})` : ''}${openKind === 'mysql' ? ' - MySQL' : openKind === 'redis' ? ' - Redis' : ''}\n${t('Agent command trust')}: ${trustLabel(trust)}`;
+    const kindSuffix = openKind === 'ssh' || openKind === 'unsupported'
+      ? ''
+      : ` - ${connectionKindLabel(connKind)}`;
+    this.tooltip = `${asset.name}${asset.address ? ` (${asset.address})` : ''}${kindSuffix}\n${t('Agent command trust')}: ${trustLabel(trust)}`;
     this.command = {
       command: 'jumpserverManager.connect',
       title: t('Connect'),
@@ -56,7 +59,9 @@ function decorateDescription(base: string, trust: AssetCommandTrust): string {
   return base ? `${base} · ${label}` : label;
 }
 
-export function getAssetOpenKind(asset: CachedJumpServerAsset): 'ssh' | 'mysql' | 'redis' | 'unsupported' {
+export type AssetOpenKind = 'ssh' | 'mysql' | 'redis' | 'k8s' | 'telnet' | 'unsupported';
+
+export function getAssetOpenKind(asset: CachedJumpServerAsset): AssetOpenKind {
   const kind = getAssetConnectionKind(asset);
   if (kind === 'mysql' || kind === 'mariadb') {
     return 'mysql';
@@ -67,20 +72,29 @@ export function getAssetOpenKind(asset: CachedJumpServerAsset): 'ssh' | 'mysql' 
   if (kind === 'ssh') {
     return 'ssh';
   }
+  if (kind === 'k8s' || kind === 'kubernetes') {
+    return 'k8s';
+  }
+  if (kind === 'telnet') {
+    return 'telnet';
+  }
   return 'unsupported';
 }
 
-function iconForAssetKind(kind: 'ssh' | 'mysql' | 'redis' | 'unsupported'): vscode.ThemeIcon {
+function iconForAssetKind(kind: AssetOpenKind): vscode.ThemeIcon {
   if (kind === 'mysql' || kind === 'redis') {
     return new vscode.ThemeIcon('database');
   }
-  if (kind === 'ssh') {
+  if (kind === 'k8s') {
+    return new vscode.ThemeIcon('symbol-namespace');
+  }
+  if (kind === 'ssh' || kind === 'telnet') {
     return new vscode.ThemeIcon('terminal');
   }
   return new vscode.ThemeIcon('circle-slash');
 }
 
-function contextValueForKind(kind: 'ssh' | 'mysql' | 'redis' | 'unsupported'): string {
+function contextValueForKind(kind: AssetOpenKind): string {
   if (kind === 'mysql') {
     return 'jumpserverMysqlAsset';
   }
@@ -89,6 +103,12 @@ function contextValueForKind(kind: 'ssh' | 'mysql' | 'redis' | 'unsupported'): s
   }
   if (kind === 'ssh') {
     return 'jumpserverAsset';
+  }
+  if (kind === 'k8s') {
+    return 'jumpserverK8sAsset';
+  }
+  if (kind === 'telnet') {
+    return 'jumpserverTelnetAsset';
   }
   return 'jumpserverUnsupportedAsset';
 }

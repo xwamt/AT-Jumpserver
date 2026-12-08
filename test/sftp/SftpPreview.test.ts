@@ -74,4 +74,59 @@ describe('SftpPreviewDocumentStore', () => {
     expect(downloadFile).not.toHaveBeenCalled();
     await expect(store.provideTextDocumentContent(uri)).resolves.toBe('already fetched');
   });
+
+  it('isolates previews of the same remote path by connection key', async () => {
+    const storagePath = join(process.cwd(), '.tmp-preview-connections');
+    cleanupPaths.push(storagePath);
+    const storageUri = vscode.Uri.file(storagePath);
+    const store = new SftpPreviewDocumentStore();
+    const downloadFile = vi.fn(async (_remote: string, local: string) => {
+      await mkdir(join(local, '..'), { recursive: true });
+      await writeFile(local, 'content');
+    });
+    const openUri = vi.fn();
+
+    const first = await openRemotePreviewFile({
+      storageUri,
+      remotePath: '/etc/nginx/nginx.conf',
+      connectionKey: 'bastion-a',
+      previewStore: store,
+      downloadFile,
+      openUri
+    });
+    const second = await openRemotePreviewFile({
+      storageUri,
+      remotePath: '/etc/nginx/nginx.conf',
+      connectionKey: 'bastion-b',
+      previewStore: store,
+      downloadFile,
+      openUri
+    });
+
+    expect(first.toString()).not.toBe(second.toString());
+    const firstPath = decodeURIComponent(first.query);
+    const secondPath = decodeURIComponent(second.query);
+    expect(firstPath).not.toBe(secondPath);
+    expect(firstPath).toContain('/sftp-preview/bastion-a/');
+    expect(secondPath).toContain('/sftp-preview/bastion-b/');
+    expect(downloadFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('defaults the preview cache namespace to "default" for existing callers', async () => {
+    const storagePath = join(process.cwd(), '.tmp-preview-default');
+    cleanupPaths.push(storagePath);
+    const store = new SftpPreviewDocumentStore();
+    const openUri = vi.fn();
+
+    const uri = await openRemotePreviewFile({
+      storageUri: vscode.Uri.file(storagePath),
+      remotePath: '/tmp/readme',
+      previewStore: store,
+      initialContent: Buffer.from('x'),
+      downloadFile: vi.fn(),
+      openUri
+    });
+
+    expect(decodeURIComponent(uri.query)).toContain('/sftp-preview/default/');
+  });
 });

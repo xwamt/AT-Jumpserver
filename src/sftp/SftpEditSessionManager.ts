@@ -4,17 +4,18 @@ import { dirname } from 'node:path';
 import * as vscode from 'vscode';
 import { formatError } from '../utils/errors';
 import { showTimedNotification } from '../utils/notifications';
-import { remoteBasename } from './RemotePath';
-import type { JumpServerSftpFileStat } from './SftpTypes';
+import { safePathSegment } from './RemotePath';
+import type { JumpServerSftpFileStat, SftpStatOptions } from './SftpTypes';
 import { t } from '../i18n/t';
 
 
 export type SftpEditSyncState = 'idle' | 'pending' | 'uploading' | 'conflict' | 'failed';
 export type SftpEditConflictChoice = 'overwrite' | 'cancel';
+export type SftpEditDiscardChoice = 'retry' | 'keep' | 'discard';
 
 export interface JumpServerSftpEditClient {
   getActiveConnectionKey(): string | undefined;
-  stat(remotePath: string, connectionKey?: string): Promise<JumpServerSftpFileStat>;
+  stat(remotePath: string, connectionKey?: string, options?: SftpStatOptions): Promise<JumpServerSftpFileStat>;
   readFile(remotePath: string, maxBytes: number, connectionKey?: string): Promise<Buffer>;
   downloadFile(remotePath: string, localPath: string, isDir?: boolean, connectionKey?: string): Promise<void>;
   uploadFile(localPath: string, remotePath: string, connectionKey?: string): Promise<void>;
@@ -24,6 +25,13 @@ export interface SftpEditUi {
   openFile(uri: vscode.Uri, remotePath: string): Promise<void>;
   confirmAutoSync(remotePath: string): Promise<boolean>;
   resolveConflict(remotePath: string): Promise<SftpEditConflictChoice>;
+  /**
+   * Undo guard for closing an editor whose last sync failed. `retry` should
+   * attempt the upload again, `keep` must leave the local file on disk, and
+   * only `discard` may delete it. UI doubles without this method keep the old
+   * delete behaviour.
+   */
+  confirmDiscardUnsynced?(remotePath: string, localPath: string): Promise<SftpEditDiscardChoice>;
   showStatus(state: SftpEditSyncState, message: string): void;
   showError(remotePath: string, message: string): Promise<void>;
 }
@@ -209,7 +217,7 @@ export class SftpEditSessionManager {
       if (!session.firstSaveConfirmed) {
         const confirmed = await this.options.ui.confirmAutoSync(session.remotePath);
         if (!confirmed) {
-          await this.failSync(session, new Error('Remote sync was not enabled. Save was not uploaded.'));
+          await this.failSync(session, new Error(t('Remote sync was not enabled. Save was not uploaded.')));
           return;
         }
         session.firstSaveConfirmed = true;
@@ -218,11 +226,11 @@ export class SftpEditSessionManager {
       session.uploadInProgress = true;
       session.syncState = 'uploading';
       session.lastError = undefined;
-      this.options.ui.showStatus('uploading', 'Uploading remote file...');
+      this.options.ui.showStatus('uploading', t('Uploading remote file...'));
       try {
         await this.uploadIfUnchanged(session);
         session.syncState = 'idle';
-        this.options.ui.showStatus('idle', 'Remote file synced');
+        this.options.ui.showStatus('idle', t('Remote file synced'));
       } catch (error) {
         await this.failSync(session, error);
       } finally {
@@ -232,19 +240,30 @@ export class SftpEditSessionManager {
   }
 
   private async uploadIfUnchanged(session: SftpEditSession): Promise<void> {
-    const currentRemoteStat = await this.options.sftp.stat(session.remotePath, session.connectionKey);
+    // Conflict detection must not read a directory listing cached by the
+    // preview/edit open within the last 1.5 seconds: that is precisely the
+    // window in which an external edit would be missed.
+    const currentRemoteStat = await this.options.sftp.stat(
+      session.remotePath,
+      session.connectionKey,
+      { bypassCache: true }
+    );
     if (!remoteStatsMatch(currentRemoteStat, session.baseRemoteStat)) {
       session.syncState = 'conflict';
-      this.options.ui.showStatus('conflict', 'Remote file changed');
+      this.options.ui.showStatus('conflict', t('Remote file changed'));
       const choice = await this.options.ui.resolveConflict(session.remotePath);
       if (choice === 'cancel') {
-        throw new Error(`Remote sync cancelled because ${session.remotePath} changed on the server.`);
+        throw new Error(t('Remote sync cancelled because {remotePath} changed on the server.', { remotePath: session.remotePath }));
       }
       session.syncState = 'uploading';
     }
 
     await this.options.sftp.uploadFile(session.localUri.fsPath, session.remotePath, session.connectionKey);
-    const uploadedStat = await this.options.sftp.stat(session.remotePath, session.connectionKey);
+    const uploadedStat = await this.options.sftp.stat(
+      session.remotePath,
+      session.connectionKey,
+      { bypassCache: true }
+    );
     await this.verifyUploadedContent(session, uploadedStat);
     session.baseRemoteStat = uploadedStat;
   }
@@ -254,7 +273,7 @@ export class SftpEditSessionManager {
     // the whole remote file doubled every save's transfer cost.
     const localSize = (await stat(session.localUri.fsPath)).size;
     if (remoteStat.size !== localSize) {
-      throw new Error(`Remote sync verification failed for ${session.remotePath}: remote size is ${remoteStat.size} bytes, expected ${localSize} bytes.`);
+      throw new Error(t('Remote sync verification failed for {remotePath}: remote size is {remoteSize} bytes, expected {localSize} bytes.', { remotePath: session.remotePath, remoteSize: remoteStat.size, localSize }));
     }
   }
 
@@ -266,6 +285,30 @@ export class SftpEditSessionManager {
     }
     if (session.uploadTask) {
       await session.uploadTask;
+    }
+    if (session.syncState === 'failed') {
+      const confirm = this.options.ui.confirmDiscardUnsynced;
+      if (confirm) {
+        const choice = await confirm(session.remotePath, session.localUri.fsPath);
+        if (choice === 'retry') {
+          session.syncState = 'pending';
+          session.pendingUpload = true;
+          await this.startUploadDrain(session);
+          // startUploadDrain mutates syncState asynchronously; the string
+          // comparison also stops TS from narrowing it to the literal above.
+          if (String(session.syncState) === 'failed') {
+            // Still failing: keep the session and its local bytes rather than
+            // deleting work the user explicitly asked to retry.
+            return;
+          }
+        } else if (choice === 'keep') {
+          // The user keeps the local copy. Stop tracking it as an edit session
+          // but leave the file where the prompt told them it is.
+          this.sessionsByKey.delete(session.key);
+          this.sessionsByLocalPath.delete(session.localUri.fsPath);
+          return;
+        }
+      }
     }
     this.sessionsByKey.delete(session.key);
     this.sessionsByLocalPath.delete(session.localUri.fsPath);
@@ -313,6 +356,32 @@ export function createVscodeSftpEditUi(statusBarItem: vscode.StatusBarItem): Sft
       );
       return answer === overwriteAction ? 'overwrite' : 'cancel';
     },
+    async confirmDiscardUnsynced(remotePath, localPath) {
+      const retryAction = t('Retry Upload');
+      const keepAction = t('Keep Local Copy');
+      const discardAction = t('Discard Local Changes');
+      const answer = await vscode.window.showWarningMessage(
+        t('{remotePath} has changes that were not uploaded. What do you want to do?', { remotePath }),
+        { modal: true, detail: t('Local copy: {path}', { path: localPath }) },
+        retryAction,
+        keepAction,
+        discardAction
+      );
+      if (answer === retryAction) {
+        return 'retry';
+      }
+      if (answer === keepAction || answer === undefined) {
+        // Esc / the dialog close button is not consent to delete user data:
+        // keep the local copy unless the user explicitly chose Discard.
+        showTimedNotification(t('Local copy kept at {path}', { path: localPath }), 'warning');
+        return 'keep';
+      }
+      if (answer === discardAction) {
+        return 'discard';
+      }
+      showTimedNotification(t('Local copy kept at {path}', { path: localPath }), 'warning');
+      return 'keep';
+    },
     showStatus(state, message) {
       if (hideTimer) {
         clearTimeout(hideTimer);
@@ -346,10 +415,7 @@ export function createVscodeSftpEditUi(statusBarItem: vscode.StatusBarItem): Sft
 
 
 function safeCacheSegment(value: string): string {
-  return remoteBasename(value)
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
-    .replace(/^\.+/, '_')
-    .replace(/[. ]+$/g, '') || 'remote-file';
+  return safePathSegment(value);
 }
 
 function inferLanguageId(remotePath: string): string | undefined {

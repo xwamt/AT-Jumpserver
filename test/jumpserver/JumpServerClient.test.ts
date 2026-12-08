@@ -18,6 +18,7 @@ import {
   buildKokoSftpWsUrl,
   buildKokoWsUrl,
   buildOrigin,
+  ASSET_DETAIL_TTL_MS,
   DEFAULT_CONNECT_OPTIONS,
   DEFAULT_MYSQL_CONNECT_OPTIONS,
   DEFAULT_REDIS_CONNECT_OPTIONS,
@@ -32,6 +33,7 @@ import {
   resolveUsableAccounts
 } from '../../src/jumpserver/JumpServerClient';
 import { DEFAULT_ORG_ID, GLOBAL_ORG_ID } from '../../src/jumpserver/orgs';
+import { buildHttpSignatureHeaders, requestTargetOf } from '../../src/jumpserver/httpSignature';
 
 describe('JumpServerClient pure helpers', () => {
   it('builds browser origin from baseUrl', () => {
@@ -1106,6 +1108,196 @@ describe('JumpServerClient REST flow', () => {
     await expect(client.getAssetDetail('asset-1')).rejects.toThrow(/bastion hiccup/);
     await expect(client.getAssetDetail('asset-1')).resolves.toMatchObject({ id: 'asset-1' });
     expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/self/assets/asset-1/'))).toHaveLength(2);
+  });
+
+  it('expires cached asset details after five minutes', async () => {
+    vi.useFakeTimers();
+    try {
+      let detailCalls = 0;
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url.includes('/authentication/auth/')) {
+          return jsonResponse({ token: 'bearer-1' });
+        }
+        detailCalls++;
+        return jsonResponse({
+          id: 'asset-1',
+          permed_protocols: [{ name: 'ssh' }],
+          permed_accounts: [{ id: 'account-1', username: 'root', has_secret: true }]
+        });
+      });
+      const client = new JumpServerClient({
+        baseUrl: 'https://jumpserver.example.com',
+        orgId: '',
+        username: 'alan',
+        password: 'secret',
+        verifyTls: true
+      }, fetchMock);
+      vi.setSystemTime(new Date('2026-12-03T00:00:00Z'));
+
+      await client.getAssetDetail('asset-1');
+      await client.getAssetDetail('asset-1');
+      expect(detailCalls).toBe(1);
+
+      vi.advanceTimersByTime(ASSET_DETAIL_TTL_MS + 1);
+      await client.getAssetDetail('asset-1');
+      expect(detailCalls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('drops cached asset details when the organization changes', async () => {
+    let detailCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/authentication/auth/')) {
+        return jsonResponse({ token: 'bearer-1' });
+      }
+      detailCalls++;
+      return jsonResponse({
+        id: 'asset-1',
+        permed_protocols: [{ name: 'ssh' }],
+        permed_accounts: [{ id: 'account-1', username: 'root', has_secret: true }]
+      });
+    });
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'alan',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock);
+
+    await client.getAssetDetail('asset-1');
+    client.setOrgId('another-org');
+    await client.getAssetDetail('asset-1');
+
+    expect(detailCalls).toBe(2);
+  });
+
+  it('remembers a deployment rejecting token reuse and skips the next probe', async () => {
+    let patchCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/authentication/auth/')) {
+        return jsonResponse({ token: 'bearer-1' });
+      }
+      if (url.includes('/reuse/')) {
+        patchCalls++;
+        return jsonResponse({ detail: 'reuse not supported' }, { status: 400 });
+      }
+      return jsonResponse({});
+    });
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'alan',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock);
+
+    await expect(client.markTokenReusable('token-1')).resolves.toBe(false);
+    expect(client.canReuseConnectionToken()).toBe(false);
+    await expect(client.markTokenReusable('token-1')).resolves.toBe(false);
+    expect(patchCalls).toBe(1);
+
+    // A different org starts from "unknown" again.
+    client.setOrgId('another-org');
+    expect(client.canReuseConnectionToken()).toBe(true);
+  });
+
+  it('authenticates REST calls with an Access Key signature instead of a bearer login', async () => {
+    let authCalls = 0;
+    let captured: { url: string; headers: Record<string, string> } | undefined;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/authentication/auth/')) {
+        authCalls++;
+        return jsonResponse({ detail: 'must not be called' }, { status: 500 });
+      }
+      captured = { url, headers: init?.headers as Record<string, string> };
+      return jsonResponse({
+        id: 'asset-1',
+        permed_protocols: [{ name: 'ssh' }],
+        permed_accounts: [{ id: 'account-1', username: 'root', has_secret: true }]
+      });
+    });
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'alan',
+      password: '',
+      verifyTls: true,
+      authMode: 'accessKey',
+      accessKeyId: 'ak-123',
+      accessKeySecret: 'test-secret'
+    }, fetchMock);
+
+    await client.getAssetDetail('asset-1');
+
+    expect(authCalls).toBe(0);
+    expect(captured).toBeDefined();
+    expect(captured!.headers.Authorization).toContain('Signature keyId="ak-123"');
+    expect(captured!.headers.Signature).toBeUndefined();
+    const expected = buildHttpSignatureHeaders({
+      method: 'GET',
+      requestTarget: requestTargetOf(captured!.url),
+      accessKeyId: 'ak-123',
+      accessKeySecret: 'test-secret',
+      date: captured!.headers.Date,
+      accept: captured!.headers.Accept
+    });
+    expect(captured!.headers.Authorization).toBe(expected.Authorization);
+  });
+
+  it('does not retry Access Key requests after a 401', async () => {
+    let authCalls = 0;
+    let detailCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/authentication/auth/')) {
+        authCalls++;
+        return jsonResponse({ token: 'must-not-login' });
+      }
+      detailCalls++;
+      return jsonResponse({ detail: 'signature rejected' }, { status: 401 });
+    });
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'alan',
+      password: '',
+      verifyTls: true,
+      authMode: 'accessKey',
+      accessKeyId: 'ak-123',
+      accessKeySecret: 'test-secret'
+    }, fetchMock);
+
+    await expect(client.getAssetDetail('asset-1')).rejects.toThrow(/signature rejected/);
+    expect(authCalls).toBe(0);
+    expect(detailCalls).toBe(1);
+  });
+
+  it('prompts for an MFA code and retries password auth with it', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/authentication/auth/')) {
+        bodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        if (bodies.length === 1) {
+          return jsonResponse({ mfa_required: true, mfa_token: 'challenge-1' });
+        }
+        return jsonResponse({ token: 'bearer-mfa' });
+      }
+      return jsonResponse({});
+    });
+    const promptMfaCode = vi.fn(async () => '123456');
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'alan',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock, { promptMfaCode });
+
+    await expect(client.ensureAuthToken()).resolves.toBe('bearer-mfa');
+    expect(promptMfaCode).toHaveBeenCalledTimes(1);
+    expect(bodies[1]).toMatchObject({ username: 'alan', password: 'secret', mfa_code: '123456' });
   });
 
   it('creates connection token and smart endpoint requests', async () => {

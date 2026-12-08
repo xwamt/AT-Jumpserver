@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname } from 'node:path';
 import * as vscode from 'vscode';
-import { remoteBasename } from './RemotePath';
+import { remoteBasename, safePathSegment } from './RemotePath';
 
 export const JUMPSERVER_SFTP_PREVIEW_SCHEME = 'jumpserver-sftp-preview';
 
@@ -55,6 +55,12 @@ export function safePreviewDocumentName(remotePath: string): string {
 export async function openRemotePreviewFile(options: {
   storageUri: vscode.Uri;
   remotePath: string;
+  /**
+   * Namespace for the local cache. Previews are per connection: two bastions
+   * commonly expose `/etc/nginx/nginx.conf`, and a path-only hash would let the
+   * second preview overwrite the first one's cached bytes.
+   */
+  connectionKey?: string;
   previewStore: SftpPreviewDocumentStore;
   /** When the edit/preview guard already fetched the whole file, skip a second download. */
   initialContent?: Buffer;
@@ -65,6 +71,7 @@ export async function openRemotePreviewFile(options: {
   const localPreviewUri = vscode.Uri.joinPath(
     options.storageUri,
     'sftp-preview',
+    safePathSegment(options.connectionKey ?? 'default'),
     hash,
     safePreviewDocumentName(options.remotePath)
   );

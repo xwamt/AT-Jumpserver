@@ -21,11 +21,17 @@ jobs:
       - name: Install plugin dependencies
         run: npm ci
 
+      - name: Verify localization copies are in sync
+        run: npm run sync:l10n && git diff --exit-code l10n package.nls*.json
+
       - name: Typecheck
         run: npm run typecheck
 
       - name: Test
         run: npm test
+
+      - name: Build
+        run: npm run build
 
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high

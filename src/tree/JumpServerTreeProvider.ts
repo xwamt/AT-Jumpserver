@@ -8,8 +8,8 @@ export type JumpServerTreeElement = BastionTreeItem | EmptyBastionTreeItem | Gro
 
 export interface JumpServerAssetSource {
   listBastions(): Promise<JumpServerBastion[]>;
-  listCachedAssets(): Promise<CachedJumpServerAsset[]>;
-  listCachedAssetNodes?(): Promise<CachedJumpServerNode[]>;
+  listCachedAssets(bastionId?: string): Promise<CachedJumpServerAsset[]>;
+  listCachedAssetNodes?(bastionId?: string): Promise<CachedJumpServerNode[]>;
   listAssetTrustOverrides?(): Promise<Record<string, 'policy' | 'full'>>;
 }
 
@@ -18,20 +18,39 @@ interface BastionTreeIndex {
   assetsByParentKey: Map<string, CachedJumpServerAsset[]>;
 }
 
-interface TreeSnapshot {
-  trustOverlay: Record<string, 'policy' | 'full'>;
-  bastionIndices: Map<string, BastionTreeIndex>;
-}
-
 export class JumpServerTreeProvider implements vscode.TreeDataProvider<JumpServerTreeElement> {
   private readonly changed = new vscode.EventEmitter<JumpServerTreeElement | undefined>();
   readonly onDidChangeTreeData = this.changed.event;
-  private snapshotPromise: Promise<TreeSnapshot> | undefined;
+  /** Indices are built per bastion so refreshing one does not rebuild all. */
+  private readonly bastionIndexes = new Map<string, Promise<BastionTreeIndex>>();
+  private readonly knownBastionItems = new Map<string, BastionTreeItem>();
+  private trustOverlayPromise: Promise<Record<string, 'policy' | 'full'>> | undefined;
 
   constructor(private readonly source: JumpServerAssetSource) {}
 
   refresh(): void {
-    this.snapshotPromise = undefined;
+    this.bastionIndexes.clear();
+    this.knownBastionItems.clear();
+    this.trustOverlayPromise = undefined;
+    this.changed.fire(undefined);
+  }
+
+  /**
+   * Refresh a single bastion's subtree. Other bastions keep their built index
+   * and receive no change event, so a large multi-bastion deployment does not
+   * redraw every asset tree when one refresh finishes.
+   */
+  async refreshBastion(bastionId: string): Promise<void> {
+    this.bastionIndexes.delete(bastionId);
+    const bastion = (await this.source.listBastions()).find((item) => item.id === bastionId);
+    const known = this.knownBastionItems.get(bastionId);
+    // VS Code ignores a change event for a tree item that has never been
+    // rendered. A newly added (or renamed/reordered) bastion therefore needs a
+    // root refresh; only an unchanged item can be refreshed in place.
+    if (bastion && known && known.bastion.name === bastion.name && known.bastion.baseUrl === bastion.baseUrl) {
+      this.changed.fire(known);
+      return;
+    }
     this.changed.fire(undefined);
   }
 
@@ -42,81 +61,69 @@ export class JumpServerTreeProvider implements vscode.TreeDataProvider<JumpServe
   async getChildren(element?: JumpServerTreeElement): Promise<JumpServerTreeElement[]> {
     if (!element) {
       const bastions = await this.source.listBastions();
+      this.knownBastionItems.clear();
       if (bastions.length === 0) {
         return [new EmptyBastionTreeItem()];
       }
-      return [...bastions]
+      const items = [...bastions]
         .sort((a, b) => a.name.localeCompare(b.name))
         .map((bastion) => new BastionTreeItem(bastion));
+      for (const item of items) {
+        this.knownBastionItems.set(item.bastion.id, item);
+      }
+      return items;
     }
     if (element instanceof AssetTreeItem || element instanceof EmptyBastionTreeItem) {
       return [];
     }
     const bastionId = element instanceof BastionTreeItem ? element.bastion.id : element.bastionId;
-    const snapshot = await this.getSnapshot();
-    const index = snapshot.bastionIndices.get(bastionId);
+    const index = await this.getBastionIndex(bastionId);
     if (!index) {
       return [];
     }
+    const trustOverlay = await this.getTrustOverlay();
     const parentKey = pathKey(element instanceof GroupTreeItem ? element.path : []);
     const childGroups = (index.childGroupPathsByParentKey.get(parentKey) ?? [])
       .map((path) => new GroupTreeItem(path, bastionId));
     const childAssets = (index.assetsByParentKey.get(parentKey) ?? [])
-      .map((asset) => this.assetItem(asset, snapshot.trustOverlay));
+      .map((asset) => this.assetItem(asset, trustOverlay));
     return [...childGroups, ...childAssets];
   }
 
-  private getSnapshot(): Promise<TreeSnapshot> {
-    if (!this.snapshotPromise) {
-      this.snapshotPromise = this.buildSnapshot().catch((error) => {
-        this.snapshotPromise = undefined;
+  private getBastionIndex(bastionId: string): Promise<BastionTreeIndex> {
+    let promise = this.bastionIndexes.get(bastionId);
+    if (!promise) {
+      promise = this.buildBastionIndex(bastionId).catch((error) => {
+        this.bastionIndexes.delete(bastionId);
         throw error;
       });
+      this.bastionIndexes.set(bastionId, promise);
     }
-    return this.snapshotPromise;
+    return promise;
   }
 
-  private async buildSnapshot(): Promise<TreeSnapshot> {
-    const [nodes, assets, trustOverlay] = await Promise.all([
-      this.source.listCachedAssetNodes?.() ?? Promise.resolve([]),
-      this.source.listCachedAssets(),
-      this.source.listAssetTrustOverrides?.() ?? Promise.resolve({})
+  private getTrustOverlay(): Promise<Record<string, 'policy' | 'full'>> {
+    this.trustOverlayPromise ??= Promise.resolve(
+      this.source.listAssetTrustOverrides?.() ?? {}
+    ).catch((error) => {
+      this.trustOverlayPromise = undefined;
+      throw error;
+    });
+    return this.trustOverlayPromise;
+  }
+
+  private async buildBastionIndex(bastionId: string): Promise<BastionTreeIndex> {
+    const [allNodes, allAssets] = await Promise.all([
+      this.source.listCachedAssetNodes?.(bastionId) ?? Promise.resolve([]),
+      this.source.listCachedAssets(bastionId)
     ]);
-
-    const nodesByBastion = new Map<string, CachedJumpServerNode[]>();
-    for (const node of nodes) {
-      let bucket = nodesByBastion.get(node.bastionId);
-      if (!bucket) {
-        bucket = [];
-        nodesByBastion.set(node.bastionId, bucket);
-      }
-      bucket.push(node);
-    }
-
-    const assetsByBastion = new Map<string, CachedJumpServerAsset[]>();
-    for (const asset of assets) {
-      let bucket = assetsByBastion.get(asset.bastionId);
-      if (!bucket) {
-        bucket = [];
-        assetsByBastion.set(asset.bastionId, bucket);
-      }
-      bucket.push(asset);
-    }
-
-    const bastionIds = new Set<string>([...nodesByBastion.keys(), ...assetsByBastion.keys()]);
-    const bastionIndices = new Map<string, BastionTreeIndex>();
-    for (const bastionId of bastionIds) {
-      const bastionNodes = nodesByBastion.get(bastionId) ?? [];
-      const bastionAssets = assetsByBastion.get(bastionId) ?? [];
-      bastionIndices.set(
-        bastionId,
-        bastionNodes.length > 0
-          ? this.buildNodeIndex(bastionNodes, bastionAssets)
-          : this.buildGroupIndex(bastionAssets)
-      );
-    }
-
-    return { trustOverlay, bastionIndices };
+    // Sources are allowed to hand back more than the requested bastion (older
+    // test doubles ignore the argument); the index is still per bastion.
+    const nodes = allNodes.filter((node) => node.bastionId === bastionId);
+    const assets = allAssets.filter((asset) => asset.bastionId === bastionId);
+    return nodes.length > 0
+      ? this.buildNodeIndex(nodes, assets)
+      : this.buildGroupIndex(assets);
   }
 
   private assetItem(asset: CachedJumpServerAsset, trustOverlay: Record<string, 'policy' | 'full'>): AssetTreeItem {

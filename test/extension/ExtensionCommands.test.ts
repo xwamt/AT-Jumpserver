@@ -138,8 +138,10 @@ function prodBastion(overrides: Partial<JumpServerBastion> = {}): JumpServerBast
     orgId: '',
     username: 'alan',
     verifyTls: true,
-    updatedAt: 1,
-    ...overrides
+    ...overrides,
+    authMode: overrides.authMode ?? 'password',
+    accessKeyId: overrides.accessKeyId ?? '',
+    updatedAt: overrides.updatedAt ?? 1
   };
 }
 
@@ -151,8 +153,10 @@ function testBastion(overrides: Partial<JumpServerBastion> = {}): JumpServerBast
     orgId: '',
     username: 'alan',
     verifyTls: true,
-    updatedAt: 1,
-    ...overrides
+    ...overrides,
+    authMode: overrides.authMode ?? 'password',
+    accessKeyId: overrides.accessKeyId ?? '',
+    updatedAt: overrides.updatedAt ?? 1
   };
 }
 
@@ -498,6 +502,30 @@ describe('extension command wiring', () => {
 
     expect(bridgeServerMock.dispose).toHaveBeenCalled();
     expect(mcpLifecycleMock.uninstallAtSeriesConfigForCurrentIde).not.toHaveBeenCalled();
+  });
+
+  it('deactivate returns a promise that waits for the bridge to unpublish', async () => {
+    const context = contextWithSettings();
+    activate(context);
+    await vi.waitFor(() => {
+      expect(bridgeServerMock.start).toHaveBeenCalled();
+    });
+    let finishDispose!: () => void;
+    bridgeServerMock.dispose.mockImplementationOnce(
+      () => new Promise<undefined>((resolve) => { finishDispose = () => resolve(undefined); })
+    );
+
+    const result = deactivate();
+    expect(result).toBeInstanceOf(Promise);
+
+    let settled = false;
+    void result!.then(() => { settled = true; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    finishDispose();
+    await result;
+    expect(settled).toBe(true);
   });
 
   it('does not register a standalone SFTP open command from the asset list', () => {

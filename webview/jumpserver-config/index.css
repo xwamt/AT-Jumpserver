@@ -20,6 +20,11 @@ label {
   gap: 6px;
 }
 
+/* The author `label` display rule otherwise overrides the UA [hidden] hint. */
+label[data-auth-field][hidden] {
+  display: none !important;
+}
+
 input {
   padding: 6px 8px;
   color: var(--vscode-input-foreground);

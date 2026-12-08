@@ -2,7 +2,7 @@ import { createWriteStream, type WriteStream } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import type { CachedJumpServerAsset } from '../config/schema';
 import { dirname } from './RemotePath';
-import type { JumpServerSftpEntry, JumpServerSftpFileStat, SftpListDirectoryOptions, SftpUploadProgress } from './SftpTypes';
+import type { JumpServerSftpEntry, JumpServerSftpFileStat, SftpListDirectoryOptions, SftpStatOptions, SftpUploadProgress } from './SftpTypes';
 import { TransferService, type TransferReporter } from './TransferService';
 import { t } from '../i18n/t';
 
@@ -21,7 +21,7 @@ export interface JumpServerSftpSessionLike {
   /** Sessions that can stream a download chunk-by-chunk expose this; the manager then never buffers a file. */
   downloadFileToWriter?(path: string, isDir: boolean, write: (chunk: Buffer) => void | Promise<void>): Promise<void>;
   invalidateListCache?(): void;
-  stat(path: string): Promise<JumpServerSftpFileStat>;
+  stat(path: string, options?: SftpStatOptions): Promise<JumpServerSftpFileStat>;
   readFile(path: string, maxBytes: number): Promise<Buffer>;
   writeFile(path: string, content: Buffer): Promise<void>;
   createFile(path: string): Promise<void>;
@@ -223,8 +223,10 @@ export class JumpServerSftpManager {
     });
   }
 
-  stat(path: string, connectionKey?: string): Promise<JumpServerSftpFileStat> {
-    return this.ensureSession(this.requireConnection(connectionKey)).then((session) => session.stat(path));
+  stat(path: string, connectionKey?: string, options?: SftpStatOptions): Promise<JumpServerSftpFileStat> {
+    return this.ensureSession(this.requireConnection(connectionKey)).then((session) =>
+      options ? session.stat(path, options) : session.stat(path)
+    );
   }
 
   readFile(path: string, maxBytes: number, connectionKey?: string): Promise<Buffer> {
