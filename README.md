@@ -2,11 +2,14 @@
 
 AT JumpServer Terminal is a VS Code / Cursor extension for opening browser-style JumpServer SSH, MySQL, and Redis terminal sessions from the editor.
 
-**Current version: 0.2.3**
+**Current version: 0.2.4**
 
 ## Supported In This Version
 
 - Username and password login to JumpServer with inline **Test Connection** validation in the bastion config panel
+- MFA (OTP) login across REST (JumpServer v4.x 3-step `/api/v1/authentication/mfa/challenge/` and legacy `mfa_code` retry), **Test Connection**, and Web form login (`/core/auth/login/guard/` → `/core/auth/login/mfa/`), with serialized InputBox prompts and non-interactive background warmups
+- Interactive graphic login captcha Webview panel (`captcha_0` / `captcha_1` with image refresh via `/core/auth/captcha/refresh/`), `jms_public_key` RSA+AES-ECB fallback password encryption (plaintext-first for v3/non-MFA compatibility), and prefixed web session cookie persistence (`jms_sessionid`, `jms_csrftoken`, `SESSION_COOKIE_NAME_PREFIX`) with isolated REST auth cookie jars and log redaction
+- JumpServer v4.x non-admin (`OrgUser`) organization auto-detection fallback (`/api/v1/users/profile/` `workbench_orgs` / `/api/v1/orgs/orgs/current/`), immediate sidebar tree refresh on bastion save, and SSH/SFTP `account.alias` connection-token support with automatic `account.id` fallback on `perm_account_invalid`
 - Multiple JumpServer bastions in one asset tree with per-bastion Refresh, Edit, Remove, and Validate actions
 - Reused REST Bearer token and KoKo web session across connects, plus JumpServer 5.0 alignment:
   - Dynamic `connect-methods` negotiation (`web_cli`, `db_client`, `web_sftp`)
@@ -34,7 +37,7 @@ AT JumpServer Terminal is a VS Code / Cursor extension for opening browser-style
 - MySQL GUI/workbench, Chen SQL editor, schema browser, or result grid
 - Redis GUI / key browser (Redis uses the shared xterm CLI terminal only)
 - RDP, PostgreSQL, Oracle, SQL Server, Kubernetes, or other non-SSH/non-MySQL/non-Redis assets
-- SSO, MFA, captcha, private token, or access key login
+- SSO or private token login (MFA OTP and interactive Web login captcha are supported for password mode; Access Key HTTP Signature is supported on JumpServer 5.0+)
 
 ## Setup
 
@@ -110,6 +113,7 @@ npm run build
 ## Manual Verification
 
 - Configure a real JumpServer account.
+- Verify MFA (OTP) and interactive Web login captcha flow on JumpServer v4.x (including **Test Connection**, REST auth, and Web terminal login), and confirm prefixed cookies (`jms_sessionid` / `jms_csrftoken`) are reused across subsequent connects without re-prompting.
 - Refresh assets and verify node or zone grouping.
 - Connect to an SSH asset.
 - Connect a second SSH asset on the same bastion and confirm the Output channel logs `REST bearer reused` rather than a second login.

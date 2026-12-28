@@ -1,4 +1,9 @@
-import { JumpServerClient, type JumpServerWebSessionStore } from './JumpServerClient';
+import {
+  JumpServerClient,
+  type JumpServerCaptchaAnswer,
+  type JumpServerCaptchaChallenge,
+  type JumpServerWebSessionStore
+} from './JumpServerClient';
 import type { JumpServerSettingsWithPassword } from './types';
 import { log } from '../utils/logger';
 
@@ -12,6 +17,7 @@ export interface JumpServerClientAcquireOptions {
   bastionId?: string;
   kokoBearerHandshake?: boolean;
   promptMfaCode?: (challenge: Record<string, unknown>) => Promise<string | undefined>;
+  promptCaptcha?: (challenge: JumpServerCaptchaChallenge) => Promise<JumpServerCaptchaAnswer | undefined>;
 }
 
 /**
@@ -31,7 +37,8 @@ export class JumpServerClientPool {
         webSessionStore: options?.webSessionStore,
         bastionId: options?.bastionId,
         kokoBearerHandshake: options?.kokoBearerHandshake,
-        promptMfaCode: options?.promptMfaCode
+        promptMfaCode: options?.promptMfaCode,
+        promptCaptcha: options?.promptCaptcha
       })
   ) {}
 

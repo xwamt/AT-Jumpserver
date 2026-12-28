@@ -61,8 +61,52 @@ function domainMatches(host: string, cookie: JumpServerCookie): boolean {
   return cookie.hostOnly ? host === cookie.domain : host === cookie.domain || host.endsWith(`.${cookie.domain}`);
 }
 
+export function isSessionCookieName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower === 'sessionid' || lower.endsWith('_sessionid');
+}
+
+export function isCsrfCookieName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower === 'csrftoken' || lower.endsWith('_csrftoken');
+}
+
+export function isPublicKeyCookieName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower === 'jms_public_key' || lower === 'public_key' || lower.endsWith('_public_key');
+}
+
+export function isPersistedWebSessionCookieName(name: string): boolean {
+  return isSessionCookieName(name) || isCsrfCookieName(name) || name === 'SESSION_COOKIE_NAME_PREFIX';
+}
+
+export function findCsrfCookie(cookies: JumpServerCookie[]): JumpServerCookie | undefined {
+  const prefix = cookies.find((candidate) => candidate.name === 'SESSION_COOKIE_NAME_PREFIX')?.value;
+  if (prefix) {
+    const prefixed = cookies.find((candidate) => candidate.name === `${prefix}csrftoken`);
+    if (prefixed) {
+      return prefixed;
+    }
+  }
+  return cookies.find((candidate) => isCsrfCookieName(candidate.name));
+}
+
+export function mergeCookies(existing: JumpServerCookie[], incoming: JumpServerCookie[]): JumpServerCookie[] {
+  for (const cookie of incoming) {
+    const index = existing.findIndex(
+      (candidate) => candidate.name === cookie.name && candidate.domain === cookie.domain && candidate.path === cookie.path
+    );
+    if (index >= 0) {
+      existing[index] = cookie;
+    } else {
+      existing.push(cookie);
+    }
+  }
+  return existing;
+}
+
 /**
- * Deserializes a persisted web session defensively: only the two cookie names
+ * Deserializes a persisted web session defensively: only the cookie names
  * the KoKo handshake needs are accepted, and only when they still belong to
  * this bastion's host - the store is keyed by bastion id, but the base URL can
  * have been edited since the session was saved.
@@ -92,7 +136,7 @@ export function parseStoredWebSession(raw: string, baseUrl: string): JumpServerC
     if (typeof record.name !== 'string' || typeof record.value !== 'string') {
       continue;
     }
-    if (record.name !== 'sessionid' && record.name !== 'csrftoken') {
+    if (!isPersistedWebSessionCookieName(record.name)) {
       continue;
     }
     const cookie: JumpServerCookie = {

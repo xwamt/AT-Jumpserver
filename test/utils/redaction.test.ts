@@ -73,6 +73,9 @@ describe('JumpServer redaction', () => {
     expect(redactSensitiveText('sessionid=abc123; csrftoken=def456')).toBe(
       'sessionid=[REDACTED]; csrftoken=[REDACTED]'
     );
+    expect(redactSensitiveText('jms_sessionid=abc123; jms_csrftoken=def456')).toBe(
+      'jms_sessionid=[REDACTED]; jms_csrftoken=[REDACTED]'
+    );
   });
 
   it('formatError redacts tokens and cookies, not only passwords', () => {

@@ -10,9 +10,17 @@ import { JumpServerKokoTickets } from './JumpServerKokoTickets';
 import { JumpServerRestClient } from './JumpServerRestClient';
 import {
   JumpServerWebSession,
+  type JumpServerCaptchaAnswer,
+  type JumpServerCaptchaChallenge,
   type JumpServerWebSessionStore
 } from './JumpServerWebSession';
-import { GLOBAL_ORG_ID, type JumpServerOrg } from './orgs';
+export type { JumpServerCaptchaAnswer, JumpServerCaptchaChallenge };
+import {
+  extractAccessibleOrgsFromProfile,
+  GLOBAL_ORG_ID,
+  normalizeJumpServerOrgs,
+  type JumpServerOrg
+} from './orgs';
 import { buildConnectionTokenPayload, currentOsParam } from './tokenPayload';
 import type { FetchLike } from './restTransport';
 import { buildOrigin } from './urls';
@@ -51,22 +59,6 @@ export { classifyRestFailure, JumpServerApiError } from './apiError';
 export { JUMPSERVER_CLIENT_USER_AGENT } from './restTransport';
 export { buildOrigin } from './urls';
 
-function normalizeJumpServerOrgs(records: unknown[]): JumpServerOrg[] {
-  const orgs: JumpServerOrg[] = [];
-  for (const item of records) {
-    if (!item || typeof item !== 'object') {
-      continue;
-    }
-    const id = (item as { id?: unknown }).id;
-    if (!id) {
-      continue;
-    }
-    const name = (item as { name?: unknown }).name;
-    orgs.push({ id: String(id), name: String(name || id) });
-  }
-  return orgs;
-}
-
 export class JumpServerClient {
   private assetDetails = new Map<string, { detail: Record<string, any>; cachedAt: number }>();
   private detailInflight = new Map<string, Promise<Record<string, any>>>();
@@ -97,9 +89,11 @@ export class JumpServerClient {
       bastionId?: string;
       /** Password-mode MFA challenge handler; receives the server response body. */
       promptMfaCode?: (challenge: Record<string, unknown>) => Promise<string | undefined>;
+      /** Interactive login captcha handler for JumpServer deployments that require captcha. */
+      promptCaptcha?: (challenge: JumpServerCaptchaChallenge) => Promise<JumpServerCaptchaAnswer | undefined>;
     } = {}
   ) {
-    const { webSessionStore, kokoBearerHandshake, bastionId, ...restOptions } = options;
+    const { webSessionStore, kokoBearerHandshake, bastionId, promptCaptcha, ...restOptions } = options;
     this.orgId = settings.orgId;
     this.kokoBearerHandshake = Boolean(kokoBearerHandshake);
     this.bastionId = bastionId;
@@ -133,7 +127,9 @@ export class JumpServerClient {
       request: (pathOrUrl, init, requireOk, budget, allowedOrigins) =>
         this.rest.request(pathOrUrl, init, requireOk, budget, allowedOrigins),
       getCookies: () => this.rest.getCookies(),
-      setCookies: (cookies) => this.rest.setCookies(cookies)
+      setCookies: (cookies) => this.rest.setCookies(cookies),
+      promptMfaCode: restOptions.promptMfaCode,
+      promptCaptcha
     });
     if (webSessionStore) {
       this.attachWebSessionStore(webSessionStore);
@@ -286,7 +282,22 @@ export class JumpServerClient {
           throw error;
         }
         this.setOrgId('');
-        records = await this.getPaginated('/api/v1/orgs/orgs/');
+        try {
+          records = await this.getPaginated('/api/v1/orgs/orgs/');
+        } catch (retryError) {
+          if (!(retryError instanceof JumpServerApiError) || retryError.reason !== 'forbidden') {
+            throw retryError;
+          }
+          // Non-admin JumpServer users (e.g. OrgUser on v4.4.0) lack orgs.view_org
+          // and receive 403 from /api/v1/orgs/orgs/. Fall back to their own profile's
+          // org lists or current org endpoint.
+          const profile = await this.getUserProfile();
+          const profileOrgs = extractAccessibleOrgsFromProfile(profile);
+          if (profileOrgs.length > 0) {
+            return profileOrgs;
+          }
+          return [await this.getCurrentOrg()];
+        }
       }
       return normalizeJumpServerOrgs(records);
     } finally {
@@ -420,11 +431,36 @@ export class JumpServerClient {
     connectMethod?: string;
   }): Promise<{ id: string; personalCredentialId?: string }> {
     await this.ensureAuthToken();
-    const response = await this.authenticatedRequest('/api/v1/authentication/connection-token/', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(buildConnectionTokenPayload(input))
-    });
+    const postToken = (payload: Record<string, unknown>) =>
+      this.authenticatedRequest('/api/v1/authentication/connection-token/', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    let response: Response;
+    try {
+      response = await postToken(buildConnectionTokenPayload(input));
+    } catch (error) {
+      const code = error instanceof JumpServerApiError && error.details && typeof error.details === 'object'
+        ? (error.details as { code?: unknown }).code
+        : undefined;
+      if (
+        error instanceof JumpServerApiError &&
+        error.statusCode === 400 &&
+        code === 'perm_account_invalid' &&
+        input.account.kind !== 'alias' &&
+        input.account.alias &&
+        input.account.id &&
+        input.account.alias !== input.account.id
+      ) {
+        response = await postToken(buildConnectionTokenPayload({
+          ...input,
+          account: { ...input.account, alias: undefined }
+        }));
+      } else {
+        throw error;
+      }
+    }
     const body = await response.json() as { id?: unknown; personal_credential_id?: unknown };
     if (!body.id) {
       throw new Error(input.protocol === 'mysql'
@@ -488,8 +524,8 @@ export class JumpServerClient {
    * `next`. This is what lets a connect overlap the slowest cold step - the
    * form login - with the token and endpoint REST calls.
    */
-  async ensureWebSession(): Promise<void> {
-    await this.webSession.ensureWebSession();
+  async ensureWebSession(options?: { interactive?: boolean }): Promise<void> {
+    await this.webSession.ensureWebSession(options);
   }
 
   async openKokoWebSocket(input: {

@@ -312,6 +312,51 @@ describe('JumpServerClient pure helpers', () => {
       connect_options: DEFAULT_SFTP_CONNECT_OPTIONS
     });
   });
+
+  it('prefers account alias over id for SSH and SFTP connection-token payloads (JumpServer v4.4.0)', () => {
+    expect(buildConnectionTokenPayload({
+      assetId: 'asset-1',
+      account: { kind: 'managed', id: 'uuid-1', alias: 'ubuntu', username: 'ubuntu', hasSecret: true },
+      protocol: 'ssh'
+    })).toMatchObject({ account: 'ubuntu', protocol: 'ssh' });
+
+    expect(buildSftpConnectionTokenPayload({
+      assetId: 'asset-1',
+      account: { kind: 'managed', id: 'uuid-1', alias: 'ubuntu', username: 'ubuntu', hasSecret: true }
+    })).toMatchObject({ account: 'ubuntu', protocol: 'sftp' });
+  });
+
+  it('retries connection-token creation with account.id when alias fails with perm_account_invalid', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/authentication/auth/')) {
+        return jsonResponse({ token: 'bearer-1' });
+      }
+      bodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+      if (bodies.length === 1) {
+        return jsonResponse(
+          { code: 'perm_account_invalid', detail: 'Account not found' },
+          { status: 400 }
+        );
+      }
+      return jsonResponse({ id: 'token-fallback' }, { status: 201 });
+    });
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'alan',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock);
+
+    await expect(client.createConnectionToken({
+      assetId: 'asset-1',
+      account: { kind: 'managed', id: 'uuid-1', alias: 'ubuntu', username: 'ubuntu', hasSecret: true },
+      protocol: 'ssh'
+    })).resolves.toEqual({ id: 'token-fallback', personalCredentialId: undefined });
+    expect(bodies[0].account).toBe('ubuntu');
+    expect(bodies[1].account).toBe('uuid-1');
+  });
 });
 
 function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
@@ -861,6 +906,69 @@ describe('JumpServerClient health and orgs', () => {
     expect(firstHeaders['X-JMS-ORG']).toBe(GLOBAL_ORG_ID);
     expect(secondHeaders).not.toHaveProperty('X-JMS-ORG');
   });
+
+  it('falls back to profile workbench_orgs (excluding root/global) when org listing is forbidden for non-admin users', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/api/v1/authentication/auth/') {
+        return jsonResponse({ token: 'bearer-1' });
+      }
+      if (pathname === '/api/v1/orgs/orgs/') {
+        return jsonResponse({ detail: 'permission denied' }, { status: 403 });
+      }
+      if (pathname === '/api/v1/users/profile/') {
+        return jsonResponse({
+          id: 'user-1',
+          workbench_orgs: [
+            { id: GLOBAL_ORG_ID, name: 'All organizations', is_root: true },
+            { id: DEFAULT_ORG_ID, name: 'DEFAULT', is_default: true, is_root: false }
+          ]
+        });
+      }
+      return jsonResponse({});
+    });
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock);
+
+    await expect(client.listAccessibleOrgs()).resolves.toEqual([
+      { id: DEFAULT_ORG_ID, name: 'DEFAULT' }
+    ]);
+  });
+
+  it('falls back to /orgs/orgs/current/ when org listing is forbidden and profile has no org lists', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/api/v1/authentication/auth/') {
+        return jsonResponse({ token: 'bearer-1' });
+      }
+      if (pathname === '/api/v1/orgs/orgs/') {
+        return jsonResponse({ detail: 'permission denied' }, { status: 403 });
+      }
+      if (pathname === '/api/v1/users/profile/') {
+        return jsonResponse({ id: 'user-1' });
+      }
+      if (pathname === '/api/v1/orgs/orgs/current/') {
+        return jsonResponse({ id: DEFAULT_ORG_ID, name: 'DEFAULT' });
+      }
+      return jsonResponse({});
+    });
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock);
+
+    await expect(client.listAccessibleOrgs()).resolves.toEqual([
+      { id: DEFAULT_ORG_ID, name: 'DEFAULT' }
+    ]);
+  });
 });
 
 describe('JumpServerClient REST flow', () => {
@@ -1300,6 +1408,464 @@ describe('JumpServerClient REST flow', () => {
     expect(bodies[1]).toMatchObject({ username: 'alan', password: 'secret', mfa_code: '123456' });
   });
 
+  it('completes JumpServer v4.4.0 3-step REST MFA without leaking auth cookies into the web jar', async () => {
+    const calls: Array<{ url: string; cookie: string; csrf: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({
+        url: String(url),
+        cookie: headers.Cookie ?? '',
+        csrf: headers['X-CSRFToken'] ?? '',
+        body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+      });
+      if (calls.length === 1) {
+        return jsonResponse(
+          {
+            error: 'mfa_required',
+            msg: 'MFA required',
+            data: { choices: ['otp'], url: '/api/v1/authentication/mfa/challenge/' }
+          },
+          {
+            status: 200,
+            headers: { 'set-cookie': 'SESSION_COOKIE_NAME_PREFIX=jms_; Path=/, jms_sessionid=tmp-1; Path=/, jms_csrftoken=csrf-1; Path=/' }
+          }
+        );
+      }
+      if (calls.length === 2) {
+        return jsonResponse({ msg: 'ok' }, { status: 200, headers: { 'set-cookie': 'jms_sessionid=tmp-1; Path=/' } });
+      }
+      return jsonResponse(
+        { token: 'bearer-v4', keyword: 'Bearer' },
+        { status: 201, headers: { 'set-cookie': 'jms_sessionid=rest-after-mfa; Path=/' } }
+      );
+    });
+    const promptMfaCode = vi.fn(async () => '043075');
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock, { promptMfaCode });
+
+    await expect(client.ensureAuthToken()).resolves.toBe('bearer-v4');
+    expect(promptMfaCode).toHaveBeenCalledTimes(1);
+    expect(promptMfaCode).toHaveBeenCalledWith(expect.objectContaining({
+      source: 'rest',
+      choices: ['otp'],
+      mfaType: 'otp',
+      url: '/api/v1/authentication/mfa/challenge/'
+    }));
+    expect(calls[1].url).toBe('https://jumpserver.example.com/api/v1/authentication/mfa/challenge/');
+    expect(calls[1].cookie).toContain('jms_sessionid=tmp-1');
+    expect(calls[1].csrf).toBe('csrf-1');
+    expect(calls[1].body).toEqual({ type: 'otp', code: '043075' });
+    expect(calls[2].url).toBe('https://jumpserver.example.com/api/v1/authentication/auth/');
+    expect(calls[2].cookie).toContain('jms_sessionid=tmp-1');
+    expect(calls[2].body).toEqual({ username: 'bastion', password: 'secret' });
+    expect(calls[2].body).not.toHaveProperty('mfa_code');
+    expect(client.cookieHeader()).toBe('');
+    expect(client.hasWebSession()).toBe(false);
+  });
+
+  it('aborts without retrying form encoding when the REST MFA challenge is rejected', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({
+        error: 'mfa_required',
+        msg: 'MFA required',
+        data: { choices: ['otp'], url: '/api/v1/authentication/mfa/challenge/' }
+      }, { status: 400 }))
+      .mockResolvedValueOnce(jsonResponse({ error: 'mfa_failed' }, { status: 400 }));
+    const promptMfaCode = vi.fn(async () => '000000');
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock, { promptMfaCode });
+
+    await expect(client.ensureAuthToken()).rejects.toThrow(/Multi-factor authentication was rejected/);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not let Bearer REST Set-Cookie responses overwrite a live Web session cookie', async () => {
+    const store = {
+      load: vi.fn(async () => JSON.stringify({
+        cookies: [
+          { name: 'SESSION_COOKIE_NAME_PREFIX', value: 'jms_', domain: 'jumpserver.example.com', path: '/' },
+          { name: 'jms_sessionid', value: 'auth-web-sess', domain: 'jumpserver.example.com', path: '/' }
+        ]
+      })),
+      save: vi.fn(async () => undefined),
+      clear: vi.fn(async () => undefined)
+    };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ token: 'bearer-1' }))
+      .mockResolvedValueOnce(jsonResponse(
+        { id: 'user-1' },
+        { status: 200, headers: { 'set-cookie': 'jms_sessionid=anon-rest-sess; Path=/' } }
+      ));
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock, { webSessionStore: store });
+
+    await client.getUserProfile();
+    expect(client.cookieHeader()).toContain('jms_sessionid=auth-web-sess');
+    expect(client.cookieHeader()).not.toContain('anon-rest-sess');
+  });
+
+  it('completes JumpServer v4.4.0 Web form MFA with jms_public_key encryption and persists prefixed cookies', async () => {
+    const { constants, createDecipheriv, generateKeyPairSync, privateDecrypt } = await import('node:crypto');
+    const { publicKey, privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+    });
+    const pubKeyCookie = `"${Buffer.from(publicKey, 'utf8').toString('base64')}"`;
+    const savedValues: string[] = [];
+    const store = {
+      load: vi.fn(async () => undefined),
+      save: vi.fn(async (value: string) => {
+        savedValues.push(value);
+      }),
+      clear: vi.fn(async () => undefined)
+    };
+
+    let submittedEncryptedPwd = '';
+    let submittedMfaForm = '';
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/koko/connect/') {
+        return new Response('', { status: 302, headers: { location: '/core/auth/login/?next=/koko/connect/' } });
+      }
+      if (pathname === '/core/auth/login/guard/') {
+        if (String(url).includes('_=')) {
+          return new Response('', {
+            status: 302,
+            headers: { location: '/', 'set-cookie': 'jms_sessionid=web-auth-1; Path=/' }
+          });
+        }
+        return new Response('', { status: 302, headers: { location: '/core/auth/login/mfa/' } });
+      }
+      if (pathname === '/core/auth/login/mfa/') {
+        if (init?.method === 'POST') {
+          submittedMfaForm = String(init.body || '');
+          return new Response('', { status: 302, headers: { location: '/core/auth/login/guard/?_=123' } });
+        }
+        return textResponse(
+          '<form method="post" action="">' +
+          '<input type="hidden" name="csrfmiddlewaretoken" value="csrf-mfa">' +
+          '<select name="mfa_type"><option value="otp">虚拟 MFA</option></select>' +
+          '<input type="text" class="form-control input-style" placeholder="虚拟 MFA 验证码">' +
+          '</form>'
+        );
+      }
+      if (pathname === '/core/auth/login/') {
+        if (init?.method === 'POST') {
+          const pwd = new URLSearchParams(String(init.body || '')).get('password') ?? '';
+          if (!pwd.includes(':')) {
+            return textResponse('<input name="csrfmiddlewaretoken" value="csrf-login-2">', { status: 200 });
+          }
+          submittedEncryptedPwd = pwd;
+          return new Response('', { status: 302, headers: { location: '/core/auth/login/guard/' } });
+        }
+        return textResponse('<input name="csrfmiddlewaretoken" value="csrf-login">', {
+          headers: {
+            'set-cookie': [
+              'SESSION_COOKIE_NAME_PREFIX=jms_; Path=/',
+              'jms_csrftoken=csrf-cookie; Path=/',
+              `jms_public_key=${pubKeyCookie}; Path=/`,
+              'jms_sessionid=pre-login; Path=/'
+            ].join(', ')
+          }
+        });
+      }
+      return jsonResponse({});
+    });
+    const promptMfaCode = vi.fn(async () => '123456');
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'my-secret-password',
+      verifyTls: true
+    }, fetchMock, { promptMfaCode, webSessionStore: store });
+
+    await client.warmupKokoConnectPage('token-1', 1000);
+
+    // Verify password was encrypted with jms_public_key RSA+AES-ECB ZeroPadding
+    expect(submittedEncryptedPwd).toContain(':');
+    const [keyB64, pwdB64] = submittedEncryptedPwd.split(':');
+    const aesKey = privateDecrypt(
+      { key: privateKey, padding: constants.RSA_PKCS1_PADDING },
+      Buffer.from(keyB64, 'base64')
+    ).toString('utf8');
+    const keyBuf = Buffer.alloc(16);
+    Buffer.from(aesKey.slice(0, 16), 'utf8').copy(keyBuf);
+    const decipher = createDecipheriv('aes-128-ecb', keyBuf, null);
+    decipher.setAutoPadding(false);
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(pwdB64, 'base64')),
+      decipher.final()
+    ]).toString('utf8').replace(/\0+$/g, '');
+    expect(decrypted).toBe('my-secret-password');
+
+    expect(promptMfaCode).toHaveBeenCalledWith(expect.objectContaining({
+      source: 'web',
+      choices: ['otp'],
+      mfaType: 'otp',
+      url: '/core/auth/login/mfa/'
+    }));
+    const mfaParams = new URLSearchParams(submittedMfaForm);
+    expect(mfaParams.get('csrfmiddlewaretoken')).toBe('csrf-mfa');
+    expect(mfaParams.get('mfa_type')).toBe('otp');
+    expect(mfaParams.get('code')).toBe('123456');
+    expect(client.cookieHeader()).toContain('jms_sessionid=web-auth-1');
+    const persisted = JSON.parse(savedValues.at(-1) ?? '{}') as { cookies: Array<{ name: string }> };
+    expect(persisted.cookies.map((c) => c.name).sort()).toEqual([
+      'SESSION_COOKIE_NAME_PREFIX',
+      'jms_csrftoken',
+      'jms_sessionid'
+    ]);
+  });
+
+  it('throws and drops unauthenticated session cookie when Web form MFA is rejected', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/koko/connect/') {
+        return new Response('', { status: 302, headers: { location: '/core/auth/login/?next=/koko/connect/' } });
+      }
+      if (pathname === '/core/auth/login/mfa/') {
+        return init?.method === 'POST'
+          ? textResponse('<form><select name="mfa_type"><option value="otp">OTP</option></select></form>', { status: 200 })
+          : textResponse('<input type="hidden" name="csrfmiddlewaretoken" value="csrf-mfa"><select name="mfa_type"><option value="otp">OTP</option></select>');
+      }
+      if (pathname === '/core/auth/login/') {
+        return init?.method === 'POST'
+          ? new Response('', { status: 302, headers: { location: '/core/auth/login/mfa/' } })
+          : textResponse('<input name="csrfmiddlewaretoken" value="csrf-login">', {
+            headers: { 'set-cookie': 'jms_sessionid=pre-login; Path=/' }
+          });
+      }
+      return jsonResponse({});
+    });
+    const promptMfaCode = vi.fn(async () => '999999');
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock, { promptMfaCode });
+
+    await expect(client.warmupKokoConnectPage('token-1', 1000)).rejects.toThrow(/Multi-factor authentication was rejected/);
+    expect(client.hasWebSession()).toBe(false);
+  });
+
+  it('does not prompt for MFA during non-interactive ensureWebSession and drops pre-login cookie', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const target = String(url);
+      if (target.includes('/core/auth/login/mfa/')) {
+        return textResponse('<input type="hidden" name="csrfmiddlewaretoken" value="csrf-mfa"><select name="mfa_type"><option value="otp">OTP</option></select>');
+      }
+      return init?.method === 'POST'
+        ? new Response('', { status: 302, headers: { location: '/core/auth/login/mfa/' } })
+        : textResponse('<input name="csrfmiddlewaretoken" value="csrf-login">', {
+          headers: { 'set-cookie': 'jms_sessionid=pre-login; Path=/' }
+        });
+    });
+    const promptMfaCode = vi.fn(async () => '123456');
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock, { promptMfaCode });
+
+    await expect(client.ensureWebSession()).rejects.toThrow(/did not produce a session cookie/i);
+    expect(promptMfaCode).not.toHaveBeenCalled();
+    expect(client.hasWebSession()).toBe(false);
+  });
+
+  it('completes Web form login with interactive captcha refresh followed by MFA', async () => {
+    let submittedLoginBody = '';
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/koko/connect/') {
+        return new Response('', { status: 302, headers: { location: '/core/auth/login/?next=/koko/connect/' } });
+      }
+      if (pathname === '/core/auth/captcha/refresh/') {
+        return jsonResponse({ key: 'cap-2', image_url: '/core/auth/captcha/image/cap-2/' });
+      }
+      if (pathname === '/core/auth/captcha/image/cap-1/') {
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      if (pathname === '/core/auth/captcha/image/cap-2/') {
+        return new Response(new Uint8Array([4, 5, 6]), { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      if (pathname === '/core/auth/login/guard/') {
+        return String(url).includes('_=')
+          ? new Response('', { status: 302, headers: { location: '/', 'set-cookie': 'jms_sessionid=web-cap-mfa; Path=/' } })
+          : new Response('', { status: 302, headers: { location: '/core/auth/login/mfa/' } });
+      }
+      if (pathname === '/core/auth/login/mfa/') {
+        return init?.method === 'POST'
+          ? new Response('', { status: 302, headers: { location: '/core/auth/login/guard/?_=1' } })
+          : textResponse('<input type="hidden" name="csrfmiddlewaretoken" value="csrf-mfa"><select name="mfa_type"><option value="otp">OTP</option></select>');
+      }
+      if (pathname === '/core/auth/login/') {
+        if (init?.method === 'POST') {
+          submittedLoginBody = String(init.body || '');
+          return new Response('', { status: 302, headers: { location: '/core/auth/login/guard/' } });
+        }
+        return textResponse(
+          '<input type="hidden" name="csrfmiddlewaretoken" value="csrf-login">' +
+          '<img src="/core/auth/captcha/image/cap-1/" alt="captcha" class="captcha" />' +
+          '<input type="hidden" name="captcha_0" value="cap-1">' +
+          '<input type="text" name="captcha_1">',
+          { headers: { 'set-cookie': 'jms_sessionid=pre-login; Path=/' } }
+        );
+      }
+      return jsonResponse({});
+    });
+    const promptCaptcha = vi.fn(async (challenge) => {
+      expect(challenge.key).toBe('cap-1');
+      expect(challenge.imageDataUrl).toBe(`data:image/png;base64,${Buffer.from([1, 2, 3]).toString('base64')}`);
+      const refreshed = await challenge.refresh?.();
+      expect(refreshed).toEqual({
+        key: 'cap-2',
+        imageDataUrl: `data:image/png;base64,${Buffer.from([4, 5, 6]).toString('base64')}`
+      });
+      return { key: refreshed!.key, code: 'ABCD' };
+    });
+    const promptMfaCode = vi.fn(async () => '123456');
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock, { promptCaptcha, promptMfaCode });
+
+    await client.warmupKokoConnectPage('token-1', 1000);
+
+    const loginParams = new URLSearchParams(submittedLoginBody);
+    expect(loginParams.get('captcha_0')).toBe('cap-2');
+    expect(loginParams.get('captcha_1')).toBe('ABCD');
+    expect(promptCaptcha).toHaveBeenCalledTimes(1);
+    expect(promptMfaCode).toHaveBeenCalledTimes(1);
+    expect(client.cookieHeader()).toContain('jms_sessionid=web-cap-mfa');
+  });
+
+  it('throws and clears pre-login cookie when submitted captcha is rejected', async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/koko/connect/') {
+        return new Response('', { status: 302, headers: { location: '/core/auth/login/?next=/koko/connect/' } });
+      }
+      if (pathname === '/core/auth/captcha/image/cap-1/') {
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      if (pathname === '/core/auth/login/') {
+        return init?.method === 'POST'
+          ? textResponse('<input type="hidden" name="csrfmiddlewaretoken" value="csrf-2">', { status: 200 })
+          : textResponse(
+            '<input type="hidden" name="csrfmiddlewaretoken" value="csrf-1">' +
+            '<img src="/core/auth/captcha/image/cap-1/" class="captcha" />' +
+            '<input type="hidden" value="cap-1" name="captcha_0">',
+            { headers: { 'set-cookie': 'jms_sessionid=pre-login; Path=/' } }
+          );
+      }
+      return jsonResponse({});
+    });
+    const promptCaptcha = vi.fn(async () => ({ key: 'cap-1', code: 'WRONG' }));
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock, { promptCaptcha });
+
+    await expect(client.warmupKokoConnectPage('token-1', 1000)).rejects.toThrow(/captcha or password was rejected/i);
+    expect(client.hasWebSession()).toBe(false);
+    expect(promptCaptcha).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not prompt for captcha during non-interactive ensureWebSession', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/core/auth/login/') {
+        return textResponse(
+          '<input type="hidden" name="csrfmiddlewaretoken" value="csrf-1">' +
+          '<img src="/core/auth/captcha/image/cap-1/" class="captcha" />' +
+          '<input type="hidden" name="captcha_0" value="cap-1">',
+          { headers: { 'set-cookie': 'jms_sessionid=pre-login; Path=/' } }
+        );
+      }
+      return jsonResponse({});
+    });
+    const promptCaptcha = vi.fn(async () => ({ key: 'cap-1', code: 'ABCD' }));
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'bastion',
+      password: 'secret',
+      verifyTls: true
+    }, fetchMock, { promptCaptcha });
+
+    await expect(client.ensureWebSession()).rejects.toThrow(/did not produce a session cookie/i);
+    expect(promptCaptcha).not.toHaveBeenCalled();
+    expect(client.hasWebSession()).toBe(false);
+  });
+
+  it('sends plaintext password first even when jms_public_key cookie is present (v3/non-MFA compatibility)', async () => {
+    const submittedPasswords: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/koko/connect/') {
+        return new Response('', { status: 302, headers: { location: '/core/auth/login/?next=/koko/connect/' } });
+      }
+      if (pathname === '/core/auth/login/') {
+        if (init?.method === 'POST') {
+          const pwd = new URLSearchParams(String(init.body || '')).get('password') ?? '';
+          submittedPasswords.push(pwd);
+          if (pwd !== 'my-secret-password') {
+            return textResponse('<input name="csrfmiddlewaretoken" value="csrf-retry">', { status: 200 });
+          }
+          return new Response('', {
+            status: 302,
+            headers: { location: '/ui/', 'set-cookie': 'sessionid=sess-1; Path=/' }
+          });
+        }
+        return textResponse('<input name="csrfmiddlewaretoken" value="csrf-1">', {
+          headers: {
+            'set-cookie': 'csrftoken=abc; Path=/, jms_public_key="LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0="; Path=/'
+          }
+        });
+      }
+      return jsonResponse({});
+    });
+    const client = new JumpServerClient({
+      baseUrl: 'https://jumpserver.example.com',
+      orgId: '',
+      username: 'alan',
+      password: 'my-secret-password',
+      verifyTls: true
+    }, fetchMock);
+
+    await client.warmupKokoConnectPage('token-1', 1000);
+
+    expect(submittedPasswords).toEqual(['my-secret-password']);
+    expect(client.cookieHeader()).toContain('sessionid=sess-1');
+  });
+
   it('creates connection token and smart endpoint requests', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ token: 'bearer-1' }))
@@ -1560,13 +2126,27 @@ describe('JumpServerClient REST flow', () => {
   });
 
   it('opens KoKo SFTP websocket with warmed cookies', async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response('', { status: 302, headers: { location: '/core/auth/login/?next=%2Fkoko%2Fconnect%2F%3Fdisableautohash%3Dfalse%26token%3Dtoken-1' } }))
-      .mockResolvedValueOnce(textResponse('<input name="csrfmiddlewaretoken" value="csrf-1">', { headers: { 'set-cookie': 'csrftoken=abc; Path=/' } }))
-      .mockResolvedValueOnce(new Response('', { status: 302, headers: { location: '/ui/', 'set-cookie': 'sessionid=session-1; Path=/' } }))
-      .mockResolvedValueOnce(textResponse('ok'))
-      .mockResolvedValueOnce(jsonResponse({ id: 'user-1' }))
-      .mockResolvedValueOnce(textResponse('<html>koko</html>'));
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === '/api/v1/authentication/auth/') {
+        return jsonResponse({ token: 'bearer-1' });
+      }
+      if (pathname === '/api/v1/settings/client/versions/') {
+        return jsonResponse({ detail: 'not found' }, { status: 404 });
+      }
+      if (pathname === '/koko/connect/') {
+        return new Response('', {
+          status: 302,
+          headers: { location: '/core/auth/login/?next=%2Fkoko%2Fconnect%2F%3Fdisableautohash%3Dfalse%26token%3Dtoken-1' }
+        });
+      }
+      if (pathname === '/core/auth/login/') {
+        return init?.method === 'POST'
+          ? new Response('', { status: 302, headers: { location: '/ui/', 'set-cookie': 'sessionid=session-1; Path=/' } })
+          : textResponse('<input name="csrfmiddlewaretoken" value="csrf-1">', { headers: { 'set-cookie': 'csrftoken=abc; Path=/' } });
+      }
+      return textResponse('ok');
+    });
     const socket = { send: vi.fn(), close: vi.fn(), on: vi.fn(), ping: vi.fn(), terminate: vi.fn(), bufferedAmount: 0 };
     const webSocketFactory = vi.fn(async () => socket);
     const client = new JumpServerClient({

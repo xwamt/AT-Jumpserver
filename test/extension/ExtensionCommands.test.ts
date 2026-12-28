@@ -989,6 +989,27 @@ describe('extension command wiring', () => {
     expect(jumpServerClientMock.listAllAssets).toHaveBeenCalledTimes(1);
   });
 
+  it('refreshes the tree immediately on refreshBastion even when MFA or org lookup fails', async () => {
+    jumpServerClientMock.listAccessibleOrgs.mockRejectedValueOnce(
+      new Error('Multi-factor authentication is required, but no code was provided.')
+    );
+    activate(contextWithBastions([prodBastion()]));
+    const treeViewArgs = vi.mocked(vscode.window.createTreeView).mock.calls[0]?.[1] as {
+      treeDataProvider: { onDidChangeTreeData: vscode.Event<unknown> };
+    };
+    const onTreeChanged = vi.fn();
+    treeViewArgs.treeDataProvider.onDidChangeTreeData(onTreeChanged);
+
+    await registeredCommand('jumpserverManager.refreshBastion')(PROD_BASTION_ID);
+
+    expect(onTreeChanged).toHaveBeenCalledTimes(1);
+    expect(onTreeChanged).toHaveBeenCalledWith(undefined);
+    expect(notificationsMock.showTimedNotification).toHaveBeenCalledWith(
+      'Multi-factor authentication is required, but no code was provided.',
+      'error'
+    );
+  });
+
   it('removes the picked bastion after confirm and disposes its sessions', async () => {
     const context = contextWithBastions([prodBastion(), testBastion()]);
     terminalPanelMock.disposeSessionsForBastion.mockReturnValue(['term-a', 'term-b']);

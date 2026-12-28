@@ -25,7 +25,9 @@ import { SftpTreeProvider } from './tree/SftpTreeProvider';
 import { AssetTreeItem } from './tree/TreeItems';
 import { log, setLogSink } from './utils/logger';
 import { showTimedNotification } from './utils/notifications';
+import { createMfaCodePrompter } from './utils/mfaPrompt';
 import { errorMessage } from './utils/redaction';
+import { createCaptchaPrompter } from './webview/JumpServerCaptchaPanel';
 import { resolveTerminalSettings, TerminalPanel } from './webview/TerminalPanel';
 import { t } from './i18n/t';
 
@@ -442,14 +444,8 @@ async function createClient(
       ...(secrets ? { webSessionStore: createWebSessionSecretStore(secrets, bastionId) } : {}),
       bastionId,
       kokoBearerHandshake,
-      promptMfaCode: async () => {
-        const code = await vscode.window.showInputBox({
-          prompt: t('Enter the MFA verification code for {name}', { name: bastion.name }),
-          password: true,
-          ignoreFocusOut: true
-        });
-        return code || undefined;
-      }
+      promptMfaCode: createMfaCodePrompter(bastion.name),
+      promptCaptcha: createCaptchaPrompter(bastion.name)
     }
   );
 }

@@ -198,6 +198,32 @@ describe('JumpServerClient web session persistence', () => {
     }));
   });
 
+  it('restores prefixed jms_sessionid, jms_csrftoken, and SESSION_COOKIE_NAME_PREFIX without warmup fetch', async () => {
+    const store = memoryStore(storedSession([
+      { name: 'SESSION_COOKIE_NAME_PREFIX', value: 'jms_' },
+      { name: 'jms_sessionid', value: 'jms-session-1' },
+      { name: 'jms_csrftoken', value: 'jms-csrf-1' }
+    ]));
+    const fetchMock = vi.fn();
+    const webSocketFactory = vi.fn(async () => fakeSocket());
+    const client = new JumpServerClient(settings, fetchMock, { webSessionStore: store });
+
+    await client.openKokoWebSocket({
+      endpoint: { host: 'koko.example.com', https_port: 443 },
+      tokenId: 'token-1',
+      cols: 80,
+      rows: 24,
+      webSocketFactory
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(webSocketFactory).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      headers: expect.objectContaining({
+        Cookie: expect.stringContaining('jms_sessionid=jms-session-1')
+      })
+    }));
+  });
+
   it('makes ensureWebSession a no-op when a restored sessionid exists', async () => {
     const store = memoryStore(storedSession([{ name: 'sessionid', value: 'session-1' }]));
     const fetchMock = vi.fn();

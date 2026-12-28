@@ -70,7 +70,7 @@ export function buildConnectionTokenPayload(input: {
 
   return {
     asset: input.assetId,
-    account: input.account.id,
+    account: input.account.alias || input.account.id,
     protocol: input.protocol,
     input_username: input.account.username,
     input_secret: '',
@@ -101,7 +101,7 @@ export function buildSftpConnectionTokenPayload(input: {
 
   return {
     asset: input.assetId,
-    account: input.account.id,
+    account: input.account.alias || input.account.id,
     protocol: 'sftp',
     input_username: input.account.username,
     input_secret: '',

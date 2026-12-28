@@ -206,6 +206,9 @@ async function refreshBastion(
   createClient: (bastionId: string) => Promise<JumpServerClient>
 ): Promise<BastionRefreshResult> {
   const bastion = await configManager.requireBastion(bastionId);
+  // Show a newly saved or renamed bastion in the sidebar immediately, even if
+  // the subsequent MFA prompt, org lookup, or network sync fails or is cancelled.
+  await treeProvider.refreshBastion(bastionId);
   const client = await createClient(bastionId);
   const org = await ensureOrgContext(configManager, client, bastion);
   if (!org) {

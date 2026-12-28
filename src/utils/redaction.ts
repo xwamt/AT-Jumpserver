@@ -22,7 +22,7 @@ const COOKIE_HEADER_PATTERN = /Cookie:\s*[^;\r\n]+/gi;
  * visible is deliberate - a log line that says which credential was rejected is
  * worth far more than one that says `[REDACTED]` and nothing else.
  */
-const CREDENTIAL_PAIR_PATTERN = /\b(csrftoken|sessionid|token|password|secret|cookie)\s*=\s*([^;\s&]+)/gi;
+const CREDENTIAL_PAIR_PATTERN = /\b([a-z0-9_-]*(?:csrftoken|sessionid)|token|password|secret|cookie)\s*=\s*([^;\s&]+)/gi;
 
 const SENSITIVE_KEY = /password|secret|token|cookie|authorization|private|signature/i;
 

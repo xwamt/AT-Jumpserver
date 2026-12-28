@@ -6,6 +6,8 @@ import { buildHttpSignatureHeaders, requestTargetOf } from './httpSignature';
 import { createJumpServerFetch, type FetchLike, JUMPSERVER_CLIENT_USER_AGENT } from './restTransport';
 import {
   cookiesForUrl,
+  findCsrfCookie,
+  mergeCookies,
   parseSetCookieHeader,
   resolveJumpServerUrl,
   type JumpServerCookie
@@ -159,14 +161,27 @@ export class JumpServerRestClient {
     budget: JumpServerTimeoutBudget = 'request',
     allowedOrigins: string[] = []
   ): Promise<Response> {
+    return this.sendRequestWithJar(pathOrUrl, init, requireOk, budget, allowedOrigins, this.cookies, 'if-no-auth');
+  }
+
+  private async sendRequestWithJar(
+    pathOrUrl: string,
+    init: RequestInit,
+    requireOk: boolean,
+    budget: JumpServerTimeoutBudget,
+    allowedOrigins: string[],
+    cookieJar: JumpServerCookie[],
+    captureMode: 'always' | 'if-no-auth'
+  ): Promise<Response> {
     const url = resolveJumpServerUrl(this.settings.baseUrl, pathOrUrl, allowedOrigins);
     const headers = headersToRecord(init.headers);
-    const cookieHeader = cookiesForUrl(this.cookies, url);
+    const hasAuthHeader = hasHeader(headers, 'Authorization');
+    const cookieHeader = cookiesForUrl(cookieJar, url);
     if (
       !this.isAccessKeyAuth() &&
       cookieHeader &&
       !hasHeader(headers, 'Cookie') &&
-      !hasHeader(headers, 'Authorization')
+      !hasAuthHeader
     ) {
       headers.Cookie = cookieHeader;
     }
@@ -176,7 +191,7 @@ export class JumpServerRestClient {
     if (!hasHeader(headers, 'Origin')) {
       headers.Origin = buildOrigin(this.settings.baseUrl);
     }
-    const csrfCookie = this.cookies.find((candidate) => candidate.name === 'csrftoken');
+    const csrfCookie = findCsrfCookie(cookieJar);
     if (csrfCookie && !hasHeader(headers, 'X-CSRFToken')) {
       headers['X-CSRFToken'] = csrfCookie.value;
     }
@@ -208,7 +223,12 @@ export class JumpServerRestClient {
       budget,
       logRoute(url)
     );
-    this.captureCookies(response, url);
+    // Authenticated REST calls (Bearer/Signature) return anonymous Django
+    // session cookies on some builds (e.g. v4.4.0); never let them clobber
+    // the live KoKo web session jar.
+    if (captureMode === 'always' || !hasAuthHeader) {
+      this.captureCookiesInto(cookieJar, response, url);
+    }
     if (requireOk && !response.ok) {
       return await this.requireOkResponse(
         response,
@@ -259,13 +279,16 @@ export class JumpServerRestClient {
 
   private async loginRestBearer(): Promise<string> {
     log.info('REST bearer login');
+    // Keep REST auth cookies isolated from the KoKo web session jar: on
+    // JumpServer v4.4.0 the REST MFA session cookie cannot authenticate KoKo.
+    const authCookies: JumpServerCookie[] = [];
     // A bastion answers exactly one of the two encodings; retrying the one
     // that worked last time saves a guaranteed-to-fail round trip on every
     // re-login after a 401.
     const encodings: Array<'json' | 'form'> = this.restAuthEncoding === 'form' ? ['form', 'json'] : ['json', 'form'];
     for (let index = 0; index < encodings.length; index += 1) {
       const encoding = encodings[index];
-      const token = await this.postRestAuth(encoding, index === encodings.length - 1);
+      const token = await this.postRestAuth(encoding, index === encodings.length - 1, authCookies);
       if (token) {
         this.authToken = token;
         this.restAuthEncoding = encoding;
@@ -278,24 +301,40 @@ export class JumpServerRestClient {
   private async postRestAuth(
     encoding: 'json' | 'form',
     lastAttempt: boolean,
-    mfaCode?: string
+    authCookies: JumpServerCookie[],
+    mfaCode?: string,
+    mfaAttempted = false
   ): Promise<string | undefined> {
     const credentials: Record<string, string> = { username: this.settings.username, password: this.settings.password };
     if (mfaCode) {
       credentials.mfa_code = mfaCode;
     }
-    const response = await this.request('/api/v1/authentication/auth/', {
-      method: 'POST',
-      headers: {
-        'content-type': encoding === 'json' ? 'application/json' : 'application/x-www-form-urlencoded',
-        Accept: 'application/json'
+    const response = await this.sendRequestWithJar(
+      '/api/v1/authentication/auth/',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': encoding === 'json' ? 'application/json' : 'application/x-www-form-urlencoded',
+          Accept: 'application/json'
+        },
+        body: encoding === 'json' ? JSON.stringify(credentials) : new URLSearchParams(credentials).toString()
       },
-      body: encoding === 'json' ? JSON.stringify(credentials) : new URLSearchParams(credentials).toString()
-    }, false);
-    // Some JumpServer builds answer an MFA challenge with 200 + fields, others
-    // with 401/428. Clone the body so the normal error path can still read it.
+      false,
+      'request',
+      [],
+      authCookies,
+      'always'
+    );
+    // JumpServer answers an MFA challenge with 200 (v4.4.0), 400/403, or 401/428.
+    // Clone the body so the normal error path can still read it.
     let challenge: Record<string, unknown> | undefined;
-    if (response.ok || response.status === 401 || response.status === 428) {
+    if (
+      response.ok ||
+      response.status === 400 ||
+      response.status === 401 ||
+      response.status === 403 ||
+      response.status === 428
+    ) {
       try {
         const body = (await response.clone().json()) as unknown;
         if (body && typeof body === 'object' && !Array.isArray(body)) {
@@ -306,14 +345,67 @@ export class JumpServerRestClient {
       }
     }
     if (challenge && isMfaChallenge(challenge, response.headers.get('x-jms-mfa'))) {
-      if (mfaCode) {
+      if (mfaCode || mfaAttempted) {
         throw new UserVisibleError('Multi-factor authentication was rejected. Check the code and try again.');
       }
-      const code = await this.promptMfaCode?.(challenge);
+      const data = challenge.data && typeof challenge.data === 'object' && !Array.isArray(challenge.data)
+        ? (challenge.data as Record<string, unknown>)
+        : undefined;
+      const errorCode = typeof challenge.error === 'string' ? challenge.error.toLowerCase() : '';
+      const responseCode = typeof challenge.code === 'string' ? challenge.code.toLowerCase() : '';
+      const isChallengeEndpointFlow =
+        (typeof data?.url === 'string' && data.url.trim().length > 0) ||
+        errorCode === 'mfa_required' ||
+        responseCode === 'mfa_required';
+      const choices = Array.isArray(data?.choices)
+        ? data.choices.map(String).filter(Boolean)
+        : ['otp'];
+      const mfaType = choices.includes('otp') ? 'otp' : (choices[0] || 'otp');
+      const challengePayload: Record<string, unknown> = {
+        ...challenge,
+        source: 'rest',
+        choices,
+        mfaType,
+        ...(typeof data?.url === 'string' ? { url: data.url } : {})
+      };
+      const code = await this.promptMfaCode?.(challengePayload);
       if (!code) {
         throw new UserVisibleError('Multi-factor authentication is required, but no code was provided.');
       }
-      return this.postRestAuth(encoding, lastAttempt, code);
+      if (isChallengeEndpointFlow) {
+        const challengeUrl = typeof data?.url === 'string' && data.url.trim()
+          ? data.url.trim()
+          : '/api/v1/authentication/mfa/challenge/';
+        const challengeResp = await this.sendRequestWithJar(
+          challengeUrl,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              Accept: 'application/json'
+            },
+            body: JSON.stringify({ type: mfaType, code })
+          },
+          false,
+          'request',
+          [],
+          authCookies,
+          'always'
+        );
+        if (!challengeResp.ok) {
+          throw new UserVisibleError('Multi-factor authentication was rejected. Check the code and try again.');
+        }
+        try {
+          const challengeBody = (await challengeResp.json()) as { token?: unknown };
+          if (challengeBody && typeof challengeBody === 'object' && challengeBody.token) {
+            return String(challengeBody.token);
+          }
+        } catch {
+          // JumpServer v4.4.0 returns {"msg": "ok"} or empty body and expects a retry of /auth/.
+        }
+        return this.postRestAuth(encoding, lastAttempt, authCookies, undefined, true);
+      }
+      return this.postRestAuth(encoding, lastAttempt, authCookies, code, true);
     }
     if (!response.ok) {
       if (lastAttempt) {
@@ -367,21 +459,12 @@ export class JumpServerRestClient {
     this.onAuthReset?.();
   }
 
-  private captureCookies(response: Response, requestUrl: string): void {
+  private captureCookiesInto(cookieJar: JumpServerCookie[], response: Response, requestUrl: string): void {
     const setCookie = response.headers.get('set-cookie');
     if (!setCookie) {
       return;
     }
-    for (const cookie of parseSetCookieHeader(setCookie, requestUrl)) {
-      const existing = this.cookies.findIndex(
-        (candidate) => candidate.name === cookie.name && candidate.domain === cookie.domain && candidate.path === cookie.path
-      );
-      if (existing >= 0) {
-        this.cookies[existing] = cookie;
-      } else {
-        this.cookies.push(cookie);
-      }
-    }
+    mergeCookies(cookieJar, parseSetCookieHeader(setCookie, requestUrl));
   }
 }
 
@@ -429,6 +512,12 @@ function isMfaChallenge(body: Record<string, unknown>, header: string | null): b
     return true;
   }
   if (body.mfa_required === true || body.mfa_required === 'true' || body.mfa_required === 1) {
+    return true;
+  }
+  if (typeof body.error === 'string' && body.error.toLowerCase() === 'mfa_required') {
+    return true;
+  }
+  if (typeof body.code === 'string' && body.code.toLowerCase() === 'mfa_required') {
     return true;
   }
   return typeof body.mfa_token === 'string' || typeof body.mfa_challenge === 'string';

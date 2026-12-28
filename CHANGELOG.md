@@ -4,6 +4,19 @@
 
 ---
 
+## [v0.2.4] - 2026-12-28
+
+**JumpServer v4.x MFA（OTP）全链路适配、交互式图形验证码面板、前缀 Cookie 隔离与旧版非 MFA 兼容性修复。**
+
+### 核心改进
+- **MFA（OTP）全链路适配**：支持 JumpServer v4.x REST 3 步 MFA（`200` `error: "mfa_required"` → `POST <data.url>` 提交 `{ type, code }` → `201` 重试 `/auth/` 获取 Bearer Token），兼容 `400/403` 状态码与旧版 `mfa_code` 重试；为配置面板 **Test Connection** 补接 `promptMfaCode`；支持 Web 表单 `/core/auth/login/guard/` → `/core/auth/login/mfa/` 重定向链与动态 `mfa_type` 下拉选项解析；新增串行化 MFA 弹窗队列（`src/utils/mfaPrompt.ts`）防止多弹窗重叠互取消；后台 `ensureWebSession()` 默认非交互，避免静默预热误弹窗。
+- **交互式图形验证码 Webview 面板**：新增 `JumpServerCaptchaPanel`，当 Web 登录页包含 `captcha_0` / `captcha_1` 时由扩展宿主拉取验证码图片并以 `data:` URI 传入严格 nonce CSP 的 Webview 展示，支持点击图片或按钮调用 `/core/auth/captcha/refresh/` 刷新；验证码/密码被拒时清理预登录 Cookie 并提示明确错误。
+- **前缀 Cookie 支持、隔离、脱敏与密码加密兼容**：全面兼容 `jms_sessionid`、`jms_csrftoken`、`SESSION_COOKIE_NAME_PREFIX`；REST 登录使用独立临时 Cookie Jar 且携带 `Authorization` 头的响应不写入 Web 会话 Jar，防止匿名会话覆盖 KoKo 登录 Cookie；日志脱敏正则补齐带前缀 Cookie；Web 登录恢复**明文密码优先**，仅在非 3xx 且存在 `jms_public_key` Cookie（无验证码）时自动以 `RSA PKCS#1 v1.5 + AES-128-ECB (ZeroPadding)` 重试，兼顾 v4.4.0 与旧版非 MFA 堡垒机；补充脱敏 Web 登录诊断日志。
+- **JumpServer v4.x 普通用户与连接修复**：`refreshBastion()` 在发起网络/MFA 请求前立即刷新资产树，保存堡垒机后立刻显示在侧边栏；非管理员账号访问 `/api/v1/orgs/orgs/` 双重 `403` 时自动回退读取 `/api/v1/users/profile/`（`workbench_orgs` / `console_orgs` / `audit_orgs`，优先过滤 root/global）或 `/api/v1/orgs/orgs/current/`；SSH/Telnet/K8s/SFTP 的 `connection-token` 优先传 `account.alias`，遇到 `400 perm_account_invalid` 时自动回退 `account.id`。
+- **文档与测试**：更新 `README.md` 与中文 l10n（`zh-cn`/`zh-hans`/`zh`）；新增 `passwordCrypto`、`mfaPrompt`、`JumpServerCaptchaPanel` 等单测并补充 REST/Web MFA、Cookie 隔离、组织回退、别名回退与非 MFA 兼容回归用例（67 个测试文件 / 888 条用例通过）。
+
+---
+
 ## [v0.2.3] - 2026-12-08
 
 **项目优化计划 v2 落地 + MCP Hub `@at-series/mcp-hub@^0.4.0` 升级：跨插件活动目标发现、连接稳定性、JumpServer 5.0 鉴权与工程卫生全面提升。**

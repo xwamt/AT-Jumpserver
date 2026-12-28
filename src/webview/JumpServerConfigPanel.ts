@@ -6,6 +6,7 @@ import { JumpServerClient } from '../jumpserver/JumpServerClient';
 import { clearKokoCapabilityCache } from '../jumpserver/kokoCapability';
 import type { JumpServerSettingsWithPassword } from '../jumpserver/types';
 import { formatError } from '../utils/errors';
+import { createMfaCodePrompter } from '../utils/mfaPrompt';
 import { renderWebviewHtml, type WebviewAsset } from './html';
 import { t } from '../i18n/t';
 
@@ -51,7 +52,9 @@ export class JumpServerConfigPanel {
     input: JumpServerConfigPanelInput,
     idFactory: () => string = randomUUID,
     clientFactory: (settings: JumpServerSettingsWithPassword) => ConfigTestClient = (settings) =>
-      new JumpServerClient(settings)
+      new JumpServerClient(settings, undefined, {
+        promptMfaCode: createMfaCodePrompter(settings.baseUrl)
+      })
   ): Promise<void> {
     const panel = vscode.window.createWebviewPanel(
       'jumpserverConfig',
